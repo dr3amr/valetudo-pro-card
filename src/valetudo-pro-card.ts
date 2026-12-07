@@ -2,10 +2,7 @@ import { LitElement, html, css, PropertyValues } from 'lit';
 import { customElement, property, state, query } from 'lit/decorators.js';
 import { decodeValetudoMapPayload } from './map-decoder';
 import { ValetudoMapRenderer } from './map-renderer';
-import {
-  discoverRobotFromHass,
-  probeValetudoMqttTopic,
-} from './mqtt-discovery';
+import { discoverRobotFromHass, probeValetudoMqttTopic } from './mqtt-discovery';
 import {
   DiscoveredRobotProfile,
   ValetudoMapData,
@@ -50,13 +47,6 @@ export class ValetudoProCard extends LitElement {
     );
     return {
       entity: firstVacuum || 'vacuum.valetudo_robot',
-      features: {
-        show_consumables: true,
-        show_attachments: true,
-        show_dock_actions: true,
-        show_statistics: true,
-        enable_custom_room_order: true,
-      },
     };
   }
 
@@ -65,21 +55,36 @@ export class ValetudoProCard extends LitElement {
       throw new Error('Please define a Valetudo vacuum entity.');
     }
     this._config = {
+      ...config,
       map_options: {
         show_carpet: true,
         show_no_mop_zones: true,
+        show_no_go_zones: true,
+        show_virtual_walls: true,
         show_obstacles: true,
         show_path: true,
+        show_room_labels: true,
+        show_charger: true,
+        show_robot: true,
+        map_height: 310,
         rotate: 0,
+        crop: { top: 0, bottom: 0, left: 0, right: 0 },
+        ...(config.map_options || {}),
       },
       features: {
-        show_consumables: true,
+        show_header: true,
         show_attachments: true,
-        show_dock_actions: true,
+        show_battery: true,
+        show_transport_bar: true,
+        show_mode_header: true,
+        show_tiles_grid: true,
+        show_presets: true,
         show_statistics: true,
+        show_consumables: true,
+        show_dock_actions: true,
         enable_custom_room_order: true,
+        ...(config.features || {}),
       },
-      ...config,
     };
     this._probeAttempted = false;
     this._loadCachedMap();
@@ -96,17 +101,24 @@ export class ValetudoProCard extends LitElement {
   protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
 
-    if (changedProps.has('hass') && this.hass && this._config?.entity) {
-      this._profile = discoverRobotFromHass(
+    if (this.hass && this._config?.entity) {
+      const nextProfile = discoverRobotFromHass(
         this.hass,
         this._config.entity,
         this._config.mqtt_base_topic
       );
 
+      if (!this._mapData) {
+        this._loadCachedMap(nextProfile.mqttBaseTopic);
+      }
+
+      this._profile = nextProfile;
+
       if (
         !this._config.mqtt_base_topic &&
         !this._profile.topicAutoDetected &&
-        !this._probeAttempted
+        !this._probeAttempted &&
+        this.hass.connection
       ) {
         this._probeAttempted = true;
         probeValetudoMqttTopic(
@@ -120,7 +132,7 @@ export class ValetudoProCard extends LitElement {
               this._config.entity,
               detectedTopic
             );
-            this._loadCachedMap();
+            this._loadCachedMap(detectedTopic);
             this._ensureMqttMapSubscription();
           }
         });
@@ -137,7 +149,7 @@ export class ValetudoProCard extends LitElement {
   private async _ensureMqttMapSubscription() {
     if (!this.hass?.connection || !this._profile) return;
     const mapTopic = `${this._profile.mqttBaseTopic}/MapData/map-data`;
-    if (this._subscribedTopic === mapTopic) return;
+    if (this._subscribedTopic === mapTopic && this._mqttUnsubscribe) return;
 
     if (this._mqttUnsubscribe) {
       await this._mqttUnsubscribe();
@@ -147,11 +159,12 @@ export class ValetudoProCard extends LitElement {
     this._subscribedTopic = mapTopic;
     try {
       this._mqttUnsubscribe = await this.hass.connection.subscribeMessage(
-        async (msg: { payload: unknown }) => {
-          const decoded = await decodeValetudoMapPayload(msg.payload);
+        async (msg: any) => {
+          const raw = msg?.payload !== undefined ? msg.payload : msg;
+          const decoded = await decodeValetudoMapPayload(raw);
           if (decoded) {
             this._mapData = decoded;
-            this._saveCachedMap(decoded);
+            this._saveCachedMap(decoded, mapTopic);
             this._renderCanvas();
           }
         },
@@ -165,30 +178,31 @@ export class ValetudoProCard extends LitElement {
     }
   }
 
-  private _getCacheKey(): string {
+  private _getCacheKey(explicitTopic?: string): string {
     const topic =
+      explicitTopic ||
       this._config?.mqtt_base_topic ||
       this._profile?.mqttBaseTopic ||
       this._config?.entity;
     return `valetudo_pro_map_${topic}`;
   }
 
-  private _loadCachedMap() {
+  private _loadCachedMap(explicitTopic?: string) {
     try {
-      const raw = localStorage.getItem(this._getCacheKey());
+      const raw = localStorage.getItem(this._getCacheKey(explicitTopic));
       if (raw) {
         this._mapData = JSON.parse(raw) as ValetudoMapData;
       }
     } catch {
-      // Ignore storage read errors
+      // Ignore storage errors
     }
   }
 
-  private _saveCachedMap(map: ValetudoMapData) {
+  private _saveCachedMap(map: ValetudoMapData, topicKey?: string) {
     try {
-      localStorage.setItem(this._getCacheKey(), JSON.stringify(map));
+      localStorage.setItem(this._getCacheKey(topicKey), JSON.stringify(map));
     } catch {
-      // Ignore quota exceeded errors on large maps
+      // Ignore storage quota errors
     }
   }
 
@@ -197,22 +211,27 @@ export class ValetudoProCard extends LitElement {
     const mopAttached = Boolean(
       this._profile?.attachments.find((a) => a.type === 'mop')?.attached
     );
+    const m = this._config.map_options || {};
 
     this._renderer.render(this._canvas, this._mapData, {
       selectedSegments: this._selectedSegments,
       customOrder: this._customOrder,
-      showCarpet: this._config.map_options?.show_carpet !== false,
-      showNoMopZones: this._config.map_options?.show_no_mop_zones !== false,
-      showObstacles: this._config.map_options?.show_obstacles !== false,
-      showPath: this._config.map_options?.show_path !== false,
+      showCarpet: m.show_carpet !== false,
+      showNoMopZones: m.show_no_mop_zones !== false,
+      showNoGoZones: m.show_no_go_zones !== false,
+      showVirtualWalls: m.show_virtual_walls !== false,
+      showObstacles: m.show_obstacles !== false,
+      showPath: m.show_path !== false,
+      showRoomLabels: m.show_room_labels !== false,
+      showCharger: m.show_charger !== false,
+      showRobot: m.show_robot !== false,
       mopAttached,
+      crop: m.crop || {},
       roomOverrides: this._config.room_overrides || [],
       activeZone: this._activeZone,
       goToPin: this._goToPin,
     });
   }
-
-  /* -------------------- Canvas Pointer Interactions -------------------- */
 
   private _onCanvasPointerDown(ev: PointerEvent) {
     if (!this._canvas) return;
@@ -254,8 +273,6 @@ export class ValetudoProCard extends LitElement {
   private _onCanvasPointerUp() {
     this._isDraggingZone = false;
   }
-
-  /* -------------------- Valetudo MQTT Actions -------------------- */
 
   private async _publishMqtt(subtopic: string, payload: unknown) {
     if (!this.hass || !this._profile) return;
@@ -317,43 +334,9 @@ export class ValetudoProCard extends LitElement {
     }
   }
 
-  private async _copyAutomationYaml() {
-    if (!this._profile) return;
-    let topic = `${this._profile.mqttBaseTopic}/MapSegmentationCapability/clean/set`;
-    let payload: any = {
-      action: 'start_segment_action',
-      segment_ids: this._selectedSegments,
-      iterations: this._iterations,
-      customOrder: this._customOrder,
-    };
-
-    if (this._interactionMode === 'zone' && this._activeZone && this._mapData) {
-      const p1 = this._renderer.screenToValetudoCoords(
-        Math.min(this._activeZone.x1, this._activeZone.x2),
-        Math.min(this._activeZone.y1, this._activeZone.y2),
-        this._mapData.pixelSize
-      );
-      const p2 = this._renderer.screenToValetudoCoords(
-        Math.max(this._activeZone.x1, this._activeZone.x2),
-        Math.max(this._activeZone.y1, this._activeZone.y2),
-        this._mapData.pixelSize
-      );
-      topic = `${this._profile.mqttBaseTopic}/ZoneCleaningCapability/start/set`;
-      payload = {
-        action: 'clean',
-        zones: [{ points: { pA: { x: p1[0], y: p1[1] }, pC: { x: p2[0], y: p2[1] } } }],
-        iterations: this._iterations,
-      };
-    }
-
-    const snippet = `service: mqtt.publish\ndata:\n  topic: "${topic}"\n  payload: '${JSON.stringify(payload)}'`;
-    await navigator.clipboard.writeText(snippet);
-    this._showToast('Copied HA service YAML to clipboard');
-  }
-
   private async _resetConsumable(resetTopic?: string, name?: string) {
     if (!resetTopic || !this.hass) return;
-    if (!confirm(`Reset ${name || 'consumable'} counter to 100%?`)) return;
+    if (!confirm(`Reset ${name || 'consumable'} counter?`)) return;
     await this.hass.callService('mqtt', 'publish', {
       topic: resetTopic,
       payload: 'RESET',
@@ -381,253 +364,232 @@ export class ValetudoProCard extends LitElement {
     }, 3000);
   }
 
-  private _formatDuration(rawVal?: string): string | null {
-    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return null;
+  private _formatDuration(rawVal?: string): string {
+    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return '0 min';
     const seconds = parseFloat(rawVal);
     if (isNaN(seconds)) return rawVal;
-    const hrs = Math.floor(seconds / 3600);
-    const mins = Math.floor((seconds % 3600) / 60);
-    if (hrs > 0) return `${hrs}h ${mins}m`;
-    return `${mins}m`;
+    const mins = Math.round(seconds / 60);
+    if (mins >= 60) {
+      const hrs = Math.floor(mins / 60);
+      const rem = mins % 60;
+      return `${hrs} h ${rem} m`;
+    }
+    return `${mins} min`;
   }
 
-  private _formatArea(rawVal?: string): string | null {
-    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return null;
+  private _formatArea(rawVal?: string): string {
+    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return '0 m²';
     const num = parseFloat(rawVal);
-    if (isNaN(num)) return null;
-    // Valetudo reports area in cm² if value is very large (> 5000), otherwise m²
+    if (isNaN(num)) return '0 m²';
     const sqm = num > 5000 ? num / 10000 : num;
-    return `${sqm.toFixed(1)} m²`;
+    return `${sqm.toFixed(1).replace(/\.0$/, '')} m²`;
   }
-
-  /* -------------------- Render Template -------------------- */
 
   protected render() {
     if (!this.hass || !this._config) return html``;
-
     const vacState = this.hass.states[this._config.entity];
     if (!vacState) {
       return html`<ha-card><div class="error">Entity not found: ${this._config.entity}</div></ha-card>`;
     }
 
+    const f = this._config.features || {};
+    const m = this._config.map_options || {};
     const title = this._config.title || vacState.attributes?.friendly_name || 'Valetudo Robot';
     const battery = this._profile?.controls.batteryEntity
       ? this.hass.states[this._profile.controls.batteryEntity]?.state
       : vacState.attributes?.battery_level;
 
-    const startLabel =
-      this._interactionMode === 'rooms' && this._selectedSegments.length > 0
-        ? `Clean (${this._selectedSegments.length})`
-        : this._interactionMode === 'zone' && this._activeZone
-        ? 'Clean Zone'
-        : this._interactionMode === 'goto' && this._goToPin
-        ? 'Go Here'
-        : 'Clean All';
+    const modeTitle =
+      this._interactionMode === 'zone'
+        ? 'Zone cleanup'
+        : this._interactionMode === 'goto'
+        ? 'Go-to target'
+        : this._selectedSegments.length > 0
+        ? `Rooms (${this._selectedSegments.length})`
+        : 'Room cleanup';
 
     return html`
       <ha-card>
-        <!-- Header & Live Attachment Pills -->
-        <div class="header">
-          <div class="title-group">
-            <div class="title-row">
-              <span class="status-dot ${vacState.state === 'cleaning' ? 'pulse' : ''}"></span>
-              <span class="robot-title">${title}</span>
-            </div>
-            <span class="robot-status">${vacState.state}</span>
-          </div>
-          <div class="badges">
-            ${this._config.features?.show_attachments !== false
-              ? this._profile?.attachments.map(
-                  (att) => html`
-                    <span class="badge ${att.attached ? 'active' : 'inactive'}">
-                      ${att.type === 'mop' ? '💧' : att.type === 'watertank' ? '🚰' : '🗑️'}
-                      ${att.label}
-                    </span>
-                  `
-                )
-              : ''}
-            ${battery !== undefined
-              ? html`<span class="badge battery">🔋 ${battery}%</span>`
-              : ''}
-          </div>
-        </div>
+        ${f.show_header !== false
+          ? html`
+              <div class="top-header">
+                <div>
+                  <div class="title">${title}</div>
+                  <div class="subtitle">${vacState.state}</div>
+                </div>
+                <div class="pills">
+                  ${f.show_attachments !== false
+                    ? this._profile?.attachments.map(
+                        (a) => html`
+                          <span class="mini-pill ${a.attached ? 'on' : 'off'}">${a.label}</span>
+                        `
+                      )
+                    : ''}
+                  ${f.show_battery !== false && battery !== undefined
+                    ? html`<span class="mini-pill">🔋 ${battery}%</span>`
+                    : ''}
+                </div>
+              </div>
+            `
+          : ''}
 
-        <!-- Interactive Vector Map Viewport -->
-        <div class="map-wrapper">
+        <!-- Mode & Pass Capsule Header (inspired by reference image) -->
+        ${f.show_mode_header !== false
+          ? html`
+              <div class="mode-row">
+                <button
+                  class="mode-badge-btn"
+                  @click=${() =>
+                    (this._interactionMode =
+                      this._interactionMode === 'rooms'
+                        ? 'zone'
+                        : this._interactionMode === 'zone'
+                        ? 'goto'
+                        : 'rooms')}
+                  title="Switch interaction mode"
+                >
+                  <span class="mode-circle">${this._interactionMode === 'zone' ? '⛶' : this._interactionMode === 'goto' ? '📍' : '❖'}</span>
+                  <span>${modeTitle}</span>
+                </button>
+
+                <div class="pass-capsule">
+                  <button
+                    class="capsule-btn"
+                    @click=${() => {
+                      if (this._interactionMode === 'rooms') {
+                        this._interactionMode = 'zone';
+                      } else if (this._interactionMode === 'zone') {
+                        this._activeZone = { x1: 60, y1: 60, x2: 180, y2: 160 };
+                        this._renderCanvas();
+                      }
+                    }}
+                    title="Add / Zone mode"
+                  >
+                    +
+                  </button>
+                  <button
+                    class="capsule-text"
+                    @click=${() => (this._iterations = (this._iterations % 3) + 1)}
+                    title="Cleaning passes"
+                  >
+                    x${this._iterations}
+                  </button>
+                  <button
+                    class="capsule-play"
+                    @click=${this._startAction}
+                    title="Start cleaning"
+                  >
+                    ▶
+                  </button>
+                </div>
+              </div>
+            `
+          : ''}
+
+        <!-- Plain Transparent-Edge Map Canvas -->
+        <div
+          class="map-stage"
+          style="height: ${m.map_height || 310}px;"
+        >
           <canvas
             id="map-canvas"
             @pointerdown=${this._onCanvasPointerDown}
             @pointermove=${this._onCanvasPointerMove}
             @pointerup=${this._onCanvasPointerUp}
           ></canvas>
-
           ${!this._mapData
-            ? html`
-                <div class="map-placeholder">
-                  <div class="placeholder-card">
-                    <span>Waiting for map on <code>${this._subscribedTopic}</code></span>
-                  </div>
-                </div>
-              `
-            : ''}
-
-          <!-- Floating Map Mode Switcher -->
-          <div class="map-tools">
-            <button
-              class="tool-btn ${this._interactionMode === 'rooms' ? 'selected' : ''}"
-              @click=${() => (this._interactionMode = 'rooms')}
-              title="Room Selection"
-            >
-              Rooms
-            </button>
-            <button
-              class="tool-btn ${this._interactionMode === 'zone' ? 'selected' : ''}"
-              @click=${() => (this._interactionMode = 'zone')}
-              title="Draw Zone"
-            >
-              Zone
-            </button>
-            <button
-              class="tool-btn ${this._interactionMode === 'goto' ? 'selected' : ''}"
-              @click=${() => (this._interactionMode = 'goto')}
-              title="Pin Go-To"
-            >
-              Pin
-            </button>
-            ${this._selectedSegments.length > 0 || this._activeZone
-              ? html`
-                  <button
-                    class="tool-btn yaml-btn"
-                    @click=${this._copyAutomationYaml}
-                    title="Copy HA Automation Service Call"
-                  >
-                    📋 YAML
-                  </button>
-                `
-              : ''}
-          </div>
-        </div>
-
-        <!-- Statistics Strip (Area, Duration & Lifetime Totals) -->
-        ${this._config.features?.show_statistics !== false ? this._renderStatisticsBar() : ''}
-
-        <!-- Primary Action & Dock Bar -->
-        <div class="action-bar">
-          <button class="primary-btn" @click=${this._startAction}>▶ ${startLabel}</button>
-
-          <button
-            class="pill-btn"
-            @click=${() => (this._iterations = (this._iterations % 3) + 1)}
-            title="Cleaning Passes"
-          >
-            ${this._iterations}x
-          </button>
-
-          ${this._interactionMode === 'rooms' && this._selectedSegments.length > 1
-            ? html`
-                <button
-                  class="pill-btn ${this._customOrder ? 'active-pill' : ''}"
-                  @click=${() => {
-                    this._customOrder = !this._customOrder;
-                    this._renderCanvas();
-                  }}
-                  title="Toggle Room Sequence Order"
-                >
-                  1→2
-                </button>
-              `
-            : ''}
-
-          <button
-            class="icon-btn"
-            @click=${() =>
-              this.hass.callService('vacuum', 'pause', { entity_id: this._config.entity })}
-            title="Pause"
-          >
-            ⏸
-          </button>
-
-          <button
-            class="icon-btn"
-            @click=${() =>
-              this.hass.callService('vacuum', 'return_to_base', {
-                entity_id: this._config.entity,
-              })}
-            title="Return to Dock"
-          >
-            🏠
-          </button>
-
-          ${this._config.features?.show_dock_actions !== false &&
-          this._profile?.controls.autoEmptyButton
-            ? html`
-                <button
-                  class="icon-btn"
-                  @click=${() => this._pressButton(this._profile?.controls.autoEmptyButton)}
-                  title="Auto-Empty Dustbin"
-                >
-                  💨
-                </button>
-              `
-            : ''}
-
-          ${this._config.features?.show_dock_actions !== false &&
-          this._profile?.controls.mopWashButton
-            ? html`
-                <button
-                  class="icon-btn"
-                  @click=${() => this._pressButton(this._profile?.controls.mopWashButton)}
-                  title="Wash Mop Pads"
-                >
-                  🧼
-                </button>
-              `
+            ? html`<div class="map-empty">Waiting for map on <code>${this._subscribedTopic}</code></div>`
             : ''}
         </div>
 
-        <!-- Auto-Discovered Fan, Water & Mode Presets -->
-        ${this._renderPresetSelectors()}
-
-        <!-- Collapsible Consumables & Maintenance Drawer -->
-        ${this._config.features?.show_consumables !== false &&
-        (this._profile?.consumables.length || 0) > 0
+        <!-- Centered Pill Transport Bar (inspired by reference image) -->
+        ${f.show_transport_bar !== false
           ? html`
-              <div class="consumables-section">
+              <div class="transport-wrap">
+                <div class="transport-pill">
+                  <button
+                    class="t-btn"
+                    @click=${() =>
+                      vacState.state === 'cleaning'
+                        ? this.hass.callService('vacuum', 'pause', { entity_id: this._config.entity })
+                        : this._startAction()}
+                    title=${vacState.state === 'cleaning' ? 'Pause' : 'Start'}
+                  >
+                    ${vacState.state === 'cleaning' ? '⏸' : '▶'}
+                  </button>
+                  <button
+                    class="t-btn"
+                    @click=${() =>
+                      this.hass.callService('vacuum', 'return_to_base', {
+                        entity_id: this._config.entity,
+                      })}
+                    title="Return to Dock"
+                  >
+                    ⌂
+                  </button>
+                  <button
+                    class="t-btn ${this._interactionMode === 'goto' ? 'active-t' : ''}"
+                    @click=${() => (this._interactionMode = 'goto')}
+                    title="Pin Go-To Location"
+                  >
+                    📍
+                  </button>
+                  <button
+                    class="t-btn ${this._interactionMode === 'rooms' ? 'active-t' : ''}"
+                    @click=${() => (this._interactionMode = 'rooms')}
+                    title="Select Rooms"
+                  >
+                    ❖
+                  </button>
+                </div>
+              </div>
+            `
+          : ''}
+
+        <!-- Rounded Info & Stat Tiles Grid (inspired by reference image) -->
+        ${f.show_tiles_grid !== false ? this._renderTilesGrid(battery) : ''}
+
+        <!-- Preset Selectors & Dock Actions -->
+        ${f.show_presets !== false ? this._renderPresetsAndDock() : ''}
+
+        <!-- Consumables Drawer -->
+        ${f.show_consumables !== false && (this._profile?.consumables.length || 0) > 0
+          ? html`
+              <div class="drawer">
                 <button
-                  class="drawer-toggle"
+                  class="drawer-btn"
                   @click=${() => (this._consumablesOpen = !this._consumablesOpen)}
                 >
-                  <span>Consumables & Sensors (${this._profile?.consumables.length})</span>
+                  <span>Consumables (${this._profile?.consumables.length})</span>
                   <span>${this._consumablesOpen ? '▲' : '▼'}</span>
                 </button>
-
                 ${this._consumablesOpen
                   ? html`
-                      <div class="consumables-list">
+                      <div class="drawer-body">
                         ${this._profile?.consumables.map(
                           (c) => html`
-                            <div class="consumable-row">
-                              <div class="consumable-info">
+                            <div class="c-row">
+                              <div class="c-top">
                                 <span>${c.name}</span>
-                                <span class="consumable-val">
-                                  ${Number.isInteger(c.remainingPercent) ? c.remainingPercent : c.remainingPercent.toFixed(1)}%
+                                <span>
+                                  ${Number.isInteger(c.remainingPercent)
+                                    ? c.remainingPercent
+                                    : c.remainingPercent.toFixed(1)}%
                                   ${c.remainingHours !== undefined
-                                    ? `(${c.remainingHours}h)`
-                                    : c.remainingMinutes !== undefined
-                                    ? `(${(c.remainingMinutes / 60).toFixed(1)}h)`
+                                    ? `(${c.remainingHours} h)`
                                     : ''}
                                 </span>
                               </div>
-                              <div class="progress-track">
+                              <div class="c-bar">
                                 <div
-                                  class="progress-fill ${c.remainingPercent < 20 ? 'low' : ''}"
+                                  class="c-fill ${c.remainingPercent < 20 ? 'warn' : ''}"
                                   style="width: ${c.remainingPercent}%"
                                 ></div>
                               </div>
                               ${c.resetTopic
                                 ? html`
                                     <button
-                                      class="reset-btn"
+                                      class="c-reset"
                                       @click=${() => this._resetConsumable(c.resetTopic, c.name)}
                                     >
                                       Reset
@@ -649,84 +611,100 @@ export class ValetudoProCard extends LitElement {
     `;
   }
 
-  private _renderStatisticsBar() {
+  private _renderTilesGrid(battery: unknown) {
     if (!this._profile) return html``;
     const c = this._profile.controls;
+    const f = this._config.features || {};
 
-    const currentArea = c.areaStatEntity
-      ? this._formatArea(this.hass.states[c.areaStatEntity]?.state)
-      : null;
-    const currentTime = c.timeStatEntity
-      ? this._formatDuration(this.hass.states[c.timeStatEntity]?.state)
-      : null;
-    const totalArea = c.totalAreaStatEntity
-      ? this._formatArea(this.hass.states[c.totalAreaStatEntity]?.state)
-      : null;
-    const totalCount = c.totalCountStatEntity
-      ? this.hass.states[c.totalCountStatEntity]?.state
-      : null;
+    const fanVal = c.fanSpeedEntity ? this.hass.states[c.fanSpeedEntity]?.state : null;
+    const areaVal =
+      f.show_statistics !== false && c.areaStatEntity
+        ? this._formatArea(this.hass.states[c.areaStatEntity]?.state)
+        : null;
+    const timeVal =
+      f.show_statistics !== false && c.timeStatEntity
+        ? this._formatDuration(this.hass.states[c.timeStatEntity]?.state)
+        : null;
 
-    if (!currentArea && !currentTime && !totalArea && !totalCount) return html``;
+    const tiles: Array<{ label: string; icon: string; value: string }> = [];
+
+    if (fanVal) {
+      tiles.push({ label: 'Fan speed', icon: '❖', value: fanVal });
+    }
+    if (f.show_battery !== false && battery !== undefined) {
+      tiles.push({ label: 'Battery', icon: '🔋', value: `${battery}%` });
+    }
+    for (const item of this._profile.consumables) {
+      const hrsText =
+        item.remainingHours !== undefined
+          ? `${item.remainingHours} h`
+          : `${item.remainingPercent}%`;
+      tiles.push({
+        label: item.name,
+        icon: '⚙',
+        value: hrsText,
+      });
+    }
+    if (areaVal !== null) {
+      tiles.push({ label: 'Cleaned area', icon: '◫', value: areaVal });
+    }
+    if (timeVal !== null) {
+      tiles.push({ label: 'Cleaning time', icon: '⏳', value: timeVal });
+    }
+
+    if (tiles.length === 0) return html``;
 
     return html`
-      <div class="stats-grid">
-        ${currentArea
-          ? html`
-              <div class="stat-tile">
-                <span class="stat-label">Last Area</span>
-                <span class="stat-value">${currentArea}</span>
+      <div class="tiles-grid">
+        ${tiles.map(
+          (t) => html`
+            <div class="info-tile">
+              <div class="tile-label">${t.label}</div>
+              <div class="tile-main">
+                <span class="tile-icon">${t.icon}</span>
+                <span class="tile-val">${t.value}</span>
               </div>
-            `
-          : ''}
-        ${currentTime
-          ? html`
-              <div class="stat-tile">
-                <span class="stat-label">Duration</span>
-                <span class="stat-value">${currentTime}</span>
-              </div>
-            `
-          : ''}
-        ${totalArea
-          ? html`
-              <div class="stat-tile">
-                <span class="stat-label">Total Area</span>
-                <span class="stat-value">${totalArea}</span>
-              </div>
-            `
-          : ''}
-        ${totalCount && totalCount !== 'unknown'
-          ? html`
-              <div class="stat-tile">
-                <span class="stat-label">Runs</span>
-                <span class="stat-value">${totalCount}</span>
-              </div>
-            `
-          : ''}
+            </div>
+          `
+        )}
       </div>
     `;
   }
 
-  private _renderPresetSelectors() {
+  private _renderPresetsAndDock() {
     if (!this._profile) return html``;
-    const { fanSpeedEntity, waterUsageEntity, operationModeEntity } = this._profile.controls;
-    if (!fanSpeedEntity && !waterUsageEntity && !operationModeEntity) return html``;
+    const c = this._profile.controls;
+    const f = this._config.features || {};
 
     return html`
-      <div class="presets-bar">
-        ${operationModeEntity ? this._renderSelectControl('Mode', operationModeEntity) : ''}
-        ${fanSpeedEntity ? this._renderSelectControl('Suction', fanSpeedEntity) : ''}
-        ${waterUsageEntity ? this._renderSelectControl('Water', waterUsageEntity) : ''}
+      <div class="controls-strip">
+        ${c.operationModeEntity ? this._renderSelect('Mode', c.operationModeEntity) : ''}
+        ${c.fanSpeedEntity ? this._renderSelect('Suction', c.fanSpeedEntity) : ''}
+        ${c.waterUsageEntity ? this._renderSelect('Water', c.waterUsageEntity) : ''}
+        ${f.show_dock_actions !== false && c.autoEmptyButton
+          ? html`
+              <button class="dock-chip" @click=${() => this._pressButton(c.autoEmptyButton)}>
+                💨 Empty
+              </button>
+            `
+          : ''}
+        ${f.show_dock_actions !== false && c.mopWashButton
+          ? html`
+              <button class="dock-chip" @click=${() => this._pressButton(c.mopWashButton)}>
+                🧼 Wash
+              </button>
+            `
+          : ''}
       </div>
     `;
   }
 
-  private _renderSelectControl(label: string, entityId: string) {
+  private _renderSelect(label: string, entityId: string) {
     const stateObj = this.hass.states[entityId];
     if (!stateObj) return html``;
     const options: string[] = stateObj.attributes?.options || [];
-
     return html`
-      <div class="preset-item">
+      <div class="select-box">
         <label>${label}</label>
         <select
           @change=${(e: Event) =>
@@ -744,308 +722,278 @@ export class ValetudoProCard extends LitElement {
 
   static styles = css`
     ha-card {
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
       position: relative;
-      border-radius: var(--ha-card-border-radius, 16px);
-      background: var(--ha-card-background, var(--card-background-color, #111827));
+      padding: 14px;
+      border-radius: var(--ha-card-border-radius, 20px);
+      background: var(--ha-card-background, var(--card-background-color, #1e1e1e));
       color: var(--primary-text-color);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
     }
-    .header {
+    .top-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 16px 18px 12px;
+      margin-bottom: 10px;
       gap: 8px;
       flex-wrap: wrap;
-      background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, transparent 100%);
     }
-    .title-group {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-    .title-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #22c55e;
-    }
-    .status-dot.pulse {
-      background: #3b82f6;
-      box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.25);
-    }
-    .robot-title {
+    .title {
       font-size: 16px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
+      font-weight: 600;
     }
-    .robot-status {
+    .subtitle {
       font-size: 12px;
-      opacity: 0.7;
+      opacity: 0.68;
       text-transform: capitalize;
-      padding-left: 16px;
     }
-    .badges {
+    .pills {
       display: flex;
       gap: 6px;
       flex-wrap: wrap;
     }
-    .badge {
+    .mini-pill {
       font-size: 11px;
-      padding: 4px 9px;
-      border-radius: 999px;
       font-weight: 600;
-      background: rgba(148, 163, 184, 0.14);
-      border: 1px solid rgba(148, 163, 184, 0.18);
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
     }
-    .badge.active {
-      background: rgba(14, 165, 233, 0.18);
-      border-color: rgba(14, 165, 233, 0.35);
-      color: #38bdf8;
+    .mini-pill.off {
+      opacity: 0.4;
     }
-    .badge.inactive {
-      opacity: 0.42;
+    .mode-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
     }
-    .badge.battery {
-      background: rgba(34, 197, 94, 0.14);
-      border-color: rgba(34, 197, 94, 0.28);
-      color: #4ade80;
+    .mode-badge-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background: transparent;
+      border: none;
+      color: var(--primary-text-color);
+      font-size: 15px;
+      font-weight: 600;
+      padding: 0;
+      cursor: pointer;
     }
-    .map-wrapper {
+    .mode-circle {
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      background: rgba(185, 74, 62, 0.35);
+      color: #f3b5ae;
+      font-size: 16px;
+    }
+    .pass-capsule {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(185, 74, 62, 0.28);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+    .capsule-btn,
+    .capsule-text,
+    .capsule-play {
+      border: none;
+      background: transparent;
+      color: #f3b5ae;
+      font-weight: 600;
+      font-size: 13px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .capsule-play {
+      background: rgba(185, 74, 62, 0.65);
+      color: #ffffff;
+    }
+    .map-stage {
       position: relative;
       width: 100%;
-      height: 350px;
-      background: radial-gradient(circle at center, rgba(30, 41, 59, 0.45), rgba(15, 23, 42, 0.75));
-      border-top: 1px solid rgba(148, 163, 184, 0.12);
-      border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+      background: transparent;
       touch-action: none;
     }
     canvas {
       width: 100%;
       height: 100%;
       display: block;
+      background: transparent;
       cursor: crosshair;
     }
-    .map-placeholder {
+    .map-empty {
       position: absolute;
       inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+      display: grid;
+      place-items: center;
+      font-size: 12px;
+      opacity: 0.65;
       pointer-events: none;
-      padding: 16px;
     }
-    .placeholder-card {
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid rgba(148, 163, 184, 0.2);
-      padding: 10px 16px;
-      border-radius: 12px;
-      font-size: 12px;
-      color: #cbd5e1;
-    }
-    .map-tools {
-      position: absolute;
-      bottom: 12px;
-      right: 12px;
+    .transport-wrap {
       display: flex;
-      gap: 4px;
-      background: rgba(15, 23, 42, 0.82);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      padding: 4px;
-      border-radius: 12px;
-      backdrop-filter: blur(10px);
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+      justify-content: center;
+      margin: 10px 0 12px;
     }
-    .tool-btn {
-      background: transparent;
-      color: #e2e8f0;
+    .transport-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(185, 74, 62, 0.28);
+    }
+    .t-btn {
+      width: 38px;
+      height: 34px;
+      border-radius: 999px;
       border: none;
-      padding: 6px 10px;
-      border-radius: 8px;
-      font-size: 12px;
-      font-weight: 600;
+      background: transparent;
+      color: #f3b5ae;
+      font-size: 15px;
       cursor: pointer;
-      transition: background 0.15s ease;
     }
-    .tool-btn:hover {
-      background: rgba(255, 255, 255, 0.08);
-    }
-    .tool-btn.selected {
-      background: #2563eb;
+    .t-btn.active-t {
+      background: rgba(255, 255, 255, 0.12);
       color: #ffffff;
     }
-    .stats-grid {
+    .tiles-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(75px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
       gap: 8px;
-      padding: 10px 16px 2px;
+      margin-bottom: 12px;
     }
-    .stat-tile {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 7px 8px;
-      border-radius: 10px;
-      background: rgba(148, 163, 184, 0.08);
-      border: 1px solid rgba(148, 163, 184, 0.1);
+    .info-tile {
+      padding: 10px 12px;
+      border-radius: 16px;
+      background: rgba(140, 125, 45, 0.28);
     }
-    .stat-label {
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      opacity: 0.65;
+    .tile-label {
+      font-size: 12px;
+      opacity: 0.85;
+      margin-bottom: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .stat-value {
-      font-size: 13px;
-      font-weight: 700;
-      margin-top: 2px;
-    }
-    .action-bar {
+    .tile-main {
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .tile-icon {
+      opacity: 0.85;
+    }
+    .controls-strip {
+      display: flex;
       flex-wrap: wrap;
-    }
-    .primary-btn {
-      flex: 1;
-      min-width: 125px;
-      background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
-      color: #052e16;
-      border: none;
-      border-radius: 11px;
-      padding: 10px 16px;
-      font-weight: 700;
-      font-size: 13px;
-      cursor: pointer;
-      box-shadow: 0 4px 12px rgba(34, 197, 94, 0.25);
-      transition: transform 0.1s ease;
-    }
-    .primary-btn:active {
-      transform: scale(0.98);
-    }
-    .pill-btn,
-    .icon-btn {
-      background: rgba(148, 163, 184, 0.14);
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      color: var(--primary-text-color);
-      border-radius: 11px;
-      padding: 9px 12px;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    .active-pill {
-      background: rgba(37, 99, 235, 0.25);
-      border-color: rgba(59, 130, 246, 0.45);
-      color: #60a5fa;
-    }
-    .presets-bar {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
       gap: 8px;
-      padding: 0 16px 14px;
+      align-items: flex-end;
+      margin-bottom: 10px;
     }
-    .preset-item {
+    .select-box {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
+      flex: 1;
+      min-width: 90px;
     }
-    .preset-item label {
+    .select-box label {
       font-size: 11px;
-      font-weight: 600;
       opacity: 0.7;
     }
-    .preset-item select {
-      padding: 7px 9px;
-      border-radius: 9px;
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      background: rgba(148, 163, 184, 0.1);
+    .select-box select {
+      padding: 6px 8px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.06);
       color: var(--primary-text-color);
       font-size: 12px;
-      font-weight: 500;
     }
-    .consumables-section {
-      border-top: 1px solid rgba(148, 163, 184, 0.14);
-      padding: 10px 16px 14px;
-      background: rgba(0, 0, 0, 0.12);
+    .dock-chip {
+      padding: 7px 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--primary-text-color);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
     }
-    .drawer-toggle {
+    .drawer {
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding-top: 8px;
+    }
+    .drawer-btn {
       width: 100%;
       display: flex;
       justify-content: space-between;
       background: transparent;
       border: none;
       color: var(--primary-text-color);
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       padding: 4px 0;
       cursor: pointer;
     }
-    .consumables-list {
+    .drawer-body {
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      margin-top: 10px;
+      gap: 8px;
+      margin-top: 8px;
     }
-    .consumable-row {
+    .c-row {
       display: grid;
       grid-template-columns: 1fr auto;
       gap: 6px;
       align-items: center;
     }
-    .consumable-info {
+    .c-top {
+      grid-column: 1 / -1;
       display: flex;
       justify-content: space-between;
       font-size: 12px;
-      grid-column: 1 / -1;
     }
-    .progress-track {
-      height: 7px;
+    .c-bar {
+      height: 6px;
       border-radius: 999px;
-      background: rgba(148, 163, 184, 0.2);
+      background: rgba(255, 255, 255, 0.14);
       overflow: hidden;
     }
-    .progress-fill {
+    .c-fill {
       height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #22c55e, #4ade80);
-      transition: width 0.3s ease;
+      background: #8c7d2d;
     }
-    .progress-fill.low {
-      background: linear-gradient(90deg, #ef4444, #f87171);
+    .c-fill.warn {
+      background: #dc2626;
     }
-    .reset-btn {
+    .c-reset {
       font-size: 11px;
-      font-weight: 600;
-      padding: 4px 9px;
-      border-radius: 7px;
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      background: rgba(148, 163, 184, 0.08);
+      padding: 3px 8px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: transparent;
       color: var(--primary-text-color);
       cursor: pointer;
     }
     .toast {
       position: absolute;
-      bottom: 14px;
+      bottom: 12px;
       left: 50%;
       transform: translateX(-50%);
-      background: #0f172a;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      color: #f8fafc;
-      padding: 8px 16px;
+      background: #111827;
+      color: #f9fafb;
+      padding: 7px 14px;
       border-radius: 999px;
       font-size: 12px;
-      font-weight: 600;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
       z-index: 10;
     }
   `;
@@ -1055,6 +1003,6 @@ export class ValetudoProCard extends LitElement {
 (window as any).customCards.push({
   type: 'valetudo-pro-card',
   name: 'Valetudo Pro Card',
-  description: '1:1 Valetudo vector map, mopping controls, auto-discovery, and consumables.',
+  description: 'Valetudo vector map, mopping controls, auto-discovery, and consumables.',
   preview: true,
 });
