@@ -47,7 +47,7 @@ async function inflateBytes(bytes: Uint8Array): Promise<string> {
   if ('DecompressionStream' in window) {
     const ds = new DecompressionStream('deflate');
     const writer = ds.writable.getWriter();
-    writer.write(bytes);
+    writer.write(bytes as BufferSource);
     writer.close();
     const response = new Response(ds.readable);
     return await response.text();
