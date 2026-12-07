@@ -29,14 +29,15 @@ export class ValetudoProCard extends LitElement {
   @state() private _consumablesOpen = false;
   @state() private _toastMessage = '';
 
-  @query('#map-canvas') private _canvas!: HTMLCanvasElement;
+  @query('#map-canvas') private _canvas?: HTMLCanvasElement;
 
   private _renderer = new ValetudoMapRenderer();
   private _mqttUnsubscribe: (() => Promise<void>) | null = null;
   private _subscribedTopic = '';
+  private _activeTopic = '';
   private _isDraggingZone = false;
-  private _probeAttempted = false;
-  private _lastMapTopic = '';
+  private _probeStartedForEntity = '';
+  private _rafId = 0;
 
   public static async getConfigElement() {
     return document.createElement('valetudo-pro-card-editor');
@@ -87,76 +88,108 @@ export class ValetudoProCard extends LitElement {
         ...(config.features || {}),
       },
     };
-    this._probeAttempted = false;
-    this._loadCachedMap();
+    this._probeStartedForEntity = '';
+    this._activeTopic = '';
+    this._mapData = this._readCachedMap(this._config.mqtt_base_topic);
   }
 
   public disconnectedCallback(): void {
     super.disconnectedCallback();
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = 0;
+    }
     if (this._mqttUnsubscribe) {
-      this._mqttUnsubscribe();
+      const unsub = this._mqttUnsubscribe;
       this._mqttUnsubscribe = null;
+      this._subscribedTopic = '';
+      unsub().catch(() => {});
     }
   }
 
-protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
 
     if (!this.hass || !this._config?.entity) return;
 
-    const nextProfile = discoverRobotFromHass(
+    const discovered = discoverRobotFromHass(
       this.hass,
       this._config.entity,
       this._config.mqtt_base_topic
     );
-    this._profile = nextProfile;
 
-    const mapTopic = `${nextProfile.mqttBaseTopic}/MapData/map-data`;
-    if (mapTopic !== this._lastMapTopic) {
-      this._lastMapTopic = mapTopic;
-      if (!this._mapData) {
-        this._loadCachedMap(nextProfile.mqttBaseTopic);
+    const resolvedTopic = this._config.mqtt_base_topic || discovered.mqttBaseTopic;
+    const topicChanged = resolvedTopic !== this._activeTopic;
+
+    if (topicChanged) {
+      this._activeTopic = resolvedTopic;
+      this._profile = { ...discovered, mqttBaseTopic: resolvedTopic };
+      const cached = this._readCachedMap(resolvedTopic);
+      if (cached && cached !== this._mapData) {
+        this._mapData = cached;
       }
-      this._ensureMqttMapSubscription();
+      this._syncMqttSubscription(resolvedTopic);
     }
 
     if (
       !this._config.mqtt_base_topic &&
-      !nextProfile.topicAutoDetected &&
-      !this._probeAttempted &&
+      !discovered.topicAutoDetected &&
+      this._probeStartedForEntity !== this._config.entity &&
       this.hass.connection
     ) {
-      this._probeAttempted = true;
-      probeValetudoMqttTopic(this.hass, this._config.entity, nextProfile.model).then(
+      this._probeStartedForEntity = this._config.entity;
+      probeValetudoMqttTopic(this.hass, this._config.entity, discovered.model).then(
         (detectedTopic) => {
-          if (detectedTopic && detectedTopic !== this._config.mqtt_base_topic) {
+          if (
+            detectedTopic &&
+            detectedTopic !== this._activeTopic &&
+            !this._config.mqtt_base_topic
+          ) {
+            this._activeTopic = detectedTopic;
             this._profile = discoverRobotFromHass(
               this.hass,
               this._config.entity,
               detectedTopic
             );
-            this._lastMapTopic = `${detectedTopic}/MapData/map-data`;
-            this._loadCachedMap(detectedTopic);
-            this._ensureMqttMapSubscription();
-            this._renderCanvas();
+            const cached = this._readCachedMap(detectedTopic);
+            if (cached) {
+              this._mapData = cached;
+            }
+            this._syncMqttSubscription(detectedTopic);
+            this._scheduleCanvasRender();
           }
         }
       );
     }
 
-    if (this._canvas && this._mapData && (changedProps.has('_mapData') || changedProps.has('_config') || changedProps.has('_selectedSegments') || changedProps.has('_interactionMode') || changedProps.has('_activeZone') || changedProps.has('_goToPin'))) {
-      this._renderCanvas();
+    if (
+      this._mapData &&
+      (changedProps.has('_mapData') ||
+        changedProps.has('_config') ||
+        changedProps.has('_selectedSegments') ||
+        changedProps.has('_interactionMode') ||
+        changedProps.has('_activeZone') ||
+        changedProps.has('_goToPin') ||
+        changedProps.has('_customOrder'))
+    ) {
+      this._scheduleCanvasRender();
     }
   }
 
-  private async _ensureMqttMapSubscription() {
-    if (!this.hass?.connection || !this._profile) return;
-    const mapTopic = `${this._profile.mqttBaseTopic}/MapData/map-data`;
+  private async _syncMqttSubscription(baseTopic: string) {
+    if (!this.hass?.connection || !baseTopic) return;
+    const mapTopic = `${baseTopic}/MapData/map-data`;
     if (this._subscribedTopic === mapTopic && this._mqttUnsubscribe) return;
 
     if (this._mqttUnsubscribe) {
-      await this._mqttUnsubscribe();
+      const prevUnsub = this._mqttUnsubscribe;
       this._mqttUnsubscribe = null;
+      this._subscribedTopic = '';
+      try {
+        await prevUnsub();
+      } catch {
+        // Ignore unsubscribe errors
+      }
     }
 
     this._subscribedTopic = mapTopic;
@@ -166,9 +199,9 @@ protected updated(changedProps: PropertyValues): void {
           const raw = msg?.payload !== undefined ? msg.payload : msg;
           const decoded = await decodeValetudoMapPayload(raw);
           if (decoded) {
+            this._writeCachedMap(decoded, mapTopic);
             this._mapData = decoded;
-            this._saveCachedMap(decoded, mapTopic);
-            this._renderCanvas();
+            this._scheduleCanvasRender();
           }
         },
         {
@@ -185,31 +218,38 @@ protected updated(changedProps: PropertyValues): void {
     const topic =
       explicitTopic ||
       this._config?.mqtt_base_topic ||
-      this._profile?.mqttBaseTopic ||
+      this._activeTopic ||
       this._config?.entity;
     return `valetudo_pro_map_${topic}`;
   }
 
-  private _loadCachedMap(explicitTopic?: string) {
+  private _readCachedMap(explicitTopic?: string): ValetudoMapData | null {
     try {
       const raw = localStorage.getItem(this._getCacheKey(explicitTopic));
-      if (raw) {
-        this._mapData = JSON.parse(raw) as ValetudoMapData;
-      }
+      if (!raw) return null;
+      return JSON.parse(raw) as ValetudoMapData;
     } catch {
-      // Ignore storage errors
+      return null;
     }
   }
 
-  private _saveCachedMap(map: ValetudoMapData, topicKey?: string) {
+  private _writeCachedMap(map: ValetudoMapData, topicKey?: string) {
     try {
       localStorage.setItem(this._getCacheKey(topicKey), JSON.stringify(map));
     } catch {
-      // Ignore storage quota errors
+      // Ignore quota exceeded errors on large maps
     }
   }
 
-  private _renderCanvas() {
+  private _scheduleCanvasRender() {
+    if (this._rafId) return;
+    this._rafId = requestAnimationFrame(() => {
+      this._rafId = 0;
+      this._renderCanvasNow();
+    });
+  }
+
+  private _renderCanvasNow() {
     if (!this._canvas || !this._mapData) return;
     const mopAttached = Boolean(
       this._profile?.attachments.find((a) => a.type === 'mop')?.attached
@@ -250,15 +290,15 @@ protected updated(changedProps: PropertyValues): void {
         } else {
           this._selectedSegments = [...this._selectedSegments, segId];
         }
-        this._renderCanvas();
+        this._scheduleCanvasRender();
       }
     } else if (this._interactionMode === 'zone') {
       this._isDraggingZone = true;
       this._activeZone = { x1: x, y1: y, x2: x, y2: y };
-      this._renderCanvas();
+      this._scheduleCanvasRender();
     } else if (this._interactionMode === 'goto') {
       this._goToPin = { x, y };
-      this._renderCanvas();
+      this._scheduleCanvasRender();
     }
   }
 
@@ -270,7 +310,7 @@ protected updated(changedProps: PropertyValues): void {
       x2: ev.clientX - rect.left,
       y2: ev.clientY - rect.top,
     };
-    this._renderCanvas();
+    this._scheduleCanvasRender();
   }
 
   private _onCanvasPointerUp() {
@@ -278,8 +318,9 @@ protected updated(changedProps: PropertyValues): void {
   }
 
   private async _publishMqtt(subtopic: string, payload: unknown) {
-    if (!this.hass || !this._profile) return;
-    const topic = `${this._profile.mqttBaseTopic}/${subtopic}`;
+    const baseTopic = this._config.mqtt_base_topic || this._activeTopic;
+    if (!this.hass || !baseTopic) return;
+    const topic = `${baseTopic}/${subtopic}`;
     const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
     await this.hass.callService('mqtt', 'publish', {
       topic,
@@ -297,7 +338,7 @@ protected updated(changedProps: PropertyValues): void {
       });
       this._showToast(`Cleaning ${this._selectedSegments.length} room(s) (${this._iterations}x)`);
       this._selectedSegments = [];
-      this._renderCanvas();
+      this._scheduleCanvasRender();
     } else if (this._interactionMode === 'zone' && this._activeZone && this._mapData) {
       const p1 = this._renderer.screenToValetudoCoords(
         Math.min(this._activeZone.x1, this._activeZone.x2),
@@ -316,7 +357,7 @@ protected updated(changedProps: PropertyValues): void {
       });
       this._showToast(`Started zone clean (${this._iterations}x)`);
       this._activeZone = null;
-      this._renderCanvas();
+      this._scheduleCanvasRender();
     } else if (this._interactionMode === 'goto' && this._goToPin && this._mapData) {
       const coords = this._renderer.screenToValetudoCoords(
         this._goToPin.x,
@@ -329,7 +370,7 @@ protected updated(changedProps: PropertyValues): void {
       });
       this._showToast('Sent robot to target pin');
       this._goToPin = null;
-      this._renderCanvas();
+      this._scheduleCanvasRender();
     } else {
       await this.hass.callService('vacuum', 'start', {
         entity_id: this._config.entity,
@@ -436,7 +477,6 @@ protected updated(changedProps: PropertyValues): void {
             `
           : ''}
 
-        <!-- Mode & Pass Capsule Header (inspired by reference image) -->
         ${f.show_mode_header !== false
           ? html`
               <div class="mode-row">
@@ -463,7 +503,7 @@ protected updated(changedProps: PropertyValues): void {
                         this._interactionMode = 'zone';
                       } else if (this._interactionMode === 'zone') {
                         this._activeZone = { x1: 60, y1: 60, x2: 180, y2: 160 };
-                        this._renderCanvas();
+                        this._scheduleCanvasRender();
                       }
                     }}
                     title="Add / Zone mode"
@@ -489,11 +529,7 @@ protected updated(changedProps: PropertyValues): void {
             `
           : ''}
 
-        <!-- Plain Transparent-Edge Map Canvas -->
-        <div
-          class="map-stage"
-          style="height: ${m.map_height || 310}px;"
-        >
+        <div class="map-stage" style="height: ${m.map_height || 310}px;">
           <canvas
             id="map-canvas"
             @pointerdown=${this._onCanvasPointerDown}
@@ -501,11 +537,10 @@ protected updated(changedProps: PropertyValues): void {
             @pointerup=${this._onCanvasPointerUp}
           ></canvas>
           ${!this._mapData
-            ? html`<div class="map-empty">Waiting for map on <code>${this._subscribedTopic}</code></div>`
+            ? html`<div class="map-empty">Waiting for map on <code>${this._subscribedTopic || this._activeTopic}</code></div>`
             : ''}
         </div>
 
-        <!-- Centered Pill Transport Bar (inspired by reference image) -->
         ${f.show_transport_bar !== false
           ? html`
               <div class="transport-wrap">
@@ -549,13 +584,9 @@ protected updated(changedProps: PropertyValues): void {
             `
           : ''}
 
-        <!-- Rounded Info & Stat Tiles Grid (inspired by reference image) -->
         ${f.show_tiles_grid !== false ? this._renderTilesGrid(battery) : ''}
-
-        <!-- Preset Selectors & Dock Actions -->
         ${f.show_presets !== false ? this._renderPresetsAndDock() : ''}
 
-        <!-- Consumables Drawer -->
         ${f.show_consumables !== false && (this._profile?.consumables.length || 0) > 0
           ? html`
               <div class="drawer">
