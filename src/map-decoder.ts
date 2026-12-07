@@ -79,7 +79,8 @@ function parsePythonByteLiteral(inner: string): Uint8Array {
     if (inner[i] === '\\' && i + 1 < inner.length) {
       const next = inner[i + 1];
       if (next === 'x' && i + 3 < inner.length) {
-        const byteVal = parseInt(inner.slice(i + 2, i + 4), 16);
+        const hex = inner.slice(i + 2, i + 4);
+        const byteVal = parseInt(hex, 16);
         if (!Number.isNaN(byteVal)) {
           out.push(byteVal);
           i += 4;
@@ -126,6 +127,22 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function inflateWithFallback(bytes: Uint8Array): Promise<string> {
   if (!('DecompressionStream' in window)) {
     return new TextDecoder().decode(bytes);
@@ -135,10 +152,13 @@ async function inflateWithFallback(bytes: Uint8Array): Promise<string> {
   for (const fmt of formats) {
     try {
       const ds = new DecompressionStream(fmt);
-      const writer = ds.writable.getWriter();
-      await writer.write(bytes as BufferSource);
-      await writer.close();
-      const text = await new Response(ds.readable).text();
+      const run = async () => {
+        const writer = ds.writable.getWriter();
+        await writer.write(bytes as BufferSource);
+        await writer.close();
+        return await new Response(ds.readable).text();
+      };
+      const text = await withTimeout(run(), 1500);
       if (text.trim().startsWith('{')) {
         return text;
       }
