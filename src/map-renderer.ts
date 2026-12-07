@@ -1,12 +1,12 @@
 import { RoomOverride, ValetudoMapData, ValetudoMapLayer, ZoneRect } from './types';
 
 const SEGMENT_PALETTE = [
-  '#4E79A7', // Steel Blue
-  '#59A14F', // Sage Green
-  '#F28E2B', // Warm Amber
-  '#B07AA1', // Muted Plum
-  '#76B7B2', // Teal
-  '#EDC948', // Soft Gold
+  '#3B82F6', // Sapphire Blue
+  '#10B981', // Emerald
+  '#F59E0B', // Amber Gold
+  '#8B5CF6', // Violet
+  '#06B6D4', // Cyan
+  '#EC4899', // Rose
 ];
 
 export interface RenderedRoomHitbox {
@@ -28,7 +28,6 @@ export interface RenderOptions {
   roomOverrides: RoomOverride[];
   activeZone: ZoneRect | null;
   goToPin: { x: number; y: number } | null;
-  draftRestriction: { type: 'virtual_wall' | 'no_go_area' | 'no_mop_area'; points: number[] } | null;
 }
 
 export class ValetudoMapRenderer {
@@ -52,14 +51,15 @@ export class ValetudoMapRenderer {
     canvas.height = rect.height * dpr;
     ctx.scale(dpr, dpr);
 
-    // Clear background
+    // 1. Subtle Blueprint Grid Background
     ctx.clearRect(0, 0, rect.width, rect.height);
+    this.drawGridBackground(ctx, rect.width, rect.height);
 
     // Compute tight bounding box across all pixels
     this.computeBounds(map);
     const mapW = Math.max(1, this.bounds.maxX - this.bounds.minX);
     const mapH = Math.max(1, this.bounds.maxY - this.bounds.minY);
-    const padding = 24;
+    const padding = 28;
     const scale = Math.min(
       (rect.width - padding * 2) / mapW,
       (rect.height - padding * 2) / mapH
@@ -71,17 +71,17 @@ export class ValetudoMapRenderer {
 
     const toScreenX = (x: number) => x * scale + offsetX;
     const toScreenY = (y: number) => y * scale + offsetY;
-    const pxSize = Math.max(1, scale);
+    const pxSize = Math.max(1.1, scale * 1.04); // Slight overlap eliminates sub-pixel seams
 
-    // 1. Floor Layer
+    // 2. Floor Layer
     for (const layer of map.layers) {
       if (layer.type === 'floor') {
-        ctx.fillStyle = 'rgba(140, 155, 175, 0.22)';
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
         this.drawPixelLayer(ctx, layer, toScreenX, toScreenY, pxSize);
       }
     }
 
-    // 2. Room Segments + Carpet Overlays
+    // 3. Room Segments + Carpet Overlays
     this.roomHitboxes = [];
     let colorIdx = 0;
 
@@ -92,24 +92,24 @@ export class ValetudoMapRenderer {
         const baseColor = SEGMENT_PALETTE[colorIdx % SEGMENT_PALETTE.length];
         colorIdx++;
 
-        ctx.fillStyle = isSelected ? this.brightenHex(baseColor, 0.25) : baseColor;
-        ctx.globalAlpha = isSelected ? 0.92 : 0.65;
+        ctx.save();
+        ctx.fillStyle = isSelected ? this.brightenHex(baseColor, 0.22) : baseColor;
+        ctx.globalAlpha = isSelected ? 0.88 : 0.42;
         this.drawPixelLayer(ctx, layer, toScreenX, toScreenY, pxSize);
-        ctx.globalAlpha = 1.0;
+        ctx.restore();
 
-        // Carpet hatch overlay if material === 'carpet'
+        // Diagonal weave texture for detected carpets
         if (opts.showCarpet && layer.metaData?.material === 'carpet') {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
           for (let i = 0; i < layer.pixels.length; i += 2) {
             const x = layer.pixels[i];
             const y = layer.pixels[i + 1];
             if ((x + y) % 2 === 0) {
-              ctx.fillRect(toScreenX(x), toScreenY(y), pxSize, pxSize);
+              ctx.fillRect(toScreenX(x), toScreenY(y), pxSize * 0.7, pxSize * 0.7);
             }
           }
         }
 
-        // Compute centroid & hitbox for interactive room selection
         const hitbox = this.buildRoomHitbox(layer, segId, opts.roomOverrides);
         if (hitbox) {
           this.roomHitboxes.push(hitbox);
@@ -117,24 +117,29 @@ export class ValetudoMapRenderer {
       }
     }
 
-    // 3. Wall Layer
+    // 4. Wall Layer with Subtle Drop Shadow
     for (const layer of map.layers) {
       if (layer.type === 'wall') {
-        ctx.fillStyle = '#2c3e50';
-        this.drawPixelLayer(ctx, layer, toScreenX, toScreenY, pxSize);
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 4;
+        ctx.fillStyle = '#0f172a';
+        this.drawPixelLayer(ctx, layer, toScreenX, toScreenY, pxSize * 1.15);
+        ctx.restore();
       }
     }
 
-    // 4. Restrictions (No-Go, No-Mop, Virtual Walls)
+    // 5. Restrictions (No-Go, No-Mop, Virtual Walls)
     for (const entity of map.entities || []) {
       if (entity.type === 'no_go_area' && entity.points.length >= 8) {
         this.drawPolygonRestriction(
           ctx,
           entity.points,
+          map.pixelSize,
           toScreenX,
           toScreenY,
-          'rgba(255, 59, 48, 0.24)',
-          '#ff3b30'
+          'rgba(239, 68, 68, 0.22)',
+          '#ef4444'
         );
       } else if (
         entity.type === 'no_mop_area' &&
@@ -144,35 +149,49 @@ export class ValetudoMapRenderer {
         this.drawPolygonRestriction(
           ctx,
           entity.points,
+          map.pixelSize,
           toScreenX,
           toScreenY,
-          opts.mopAttached ? 'rgba(0, 122, 255, 0.32)' : 'rgba(0, 122, 255, 0.14)',
-          '#007aff'
+          opts.mopAttached ? 'rgba(14, 165, 233, 0.32)' : 'rgba(14, 165, 233, 0.14)',
+          '#0ea5e9'
         );
       } else if (entity.type === 'virtual_wall' && entity.points.length >= 4) {
         ctx.save();
-        ctx.strokeStyle = '#ff3b30';
+        ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.5;
+        ctx.lineCap = 'round';
         ctx.setLineDash([6, 4]);
         ctx.beginPath();
-        ctx.moveTo(toScreenX(entity.points[0] / map.pixelSize), toScreenY(entity.points[1] / map.pixelSize));
-        ctx.lineTo(toScreenX(entity.points[2] / map.pixelSize), toScreenY(entity.points[3] / map.pixelSize));
+        ctx.moveTo(
+          toScreenX(entity.points[0] / map.pixelSize),
+          toScreenY(entity.points[1] / map.pixelSize)
+        );
+        ctx.lineTo(
+          toScreenX(entity.points[2] / map.pixelSize),
+          toScreenY(entity.points[3] / map.pixelSize)
+        );
         ctx.stroke();
         ctx.restore();
       }
     }
 
-    // 5. Cleaning Path
+    // 6. Cleaning Path with Soft Glow
     if (opts.showPath) {
       for (const entity of map.entities || []) {
         if ((entity.type === 'path' || entity.type === 'predicted_path') && entity.points.length >= 4) {
           ctx.save();
-          ctx.strokeStyle =
-            entity.type === 'predicted_path'
-              ? 'rgba(255, 255, 255, 0.45)'
-              : 'rgba(255, 255, 255, 0.85)';
-          ctx.lineWidth = entity.type === 'predicted_path' ? 1.2 : 1.8;
-          if (entity.type === 'predicted_path') ctx.setLineDash([4, 4]);
+          const isPredicted = entity.type === 'predicted_path';
+          ctx.strokeStyle = isPredicted
+            ? 'rgba(255, 255, 255, 0.35)'
+            : 'rgba(255, 255, 255, 0.88)';
+          ctx.lineWidth = isPredicted ? 1.2 : 1.8;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          if (isPredicted) ctx.setLineDash([4, 4]);
+          else {
+            ctx.shadowColor = 'rgba(255, 255, 255, 0.45)';
+            ctx.shadowBlur = 3;
+          }
           ctx.beginPath();
           for (let i = 0; i < entity.points.length; i += 2) {
             const sx = toScreenX(entity.points[i] / map.pixelSize);
@@ -186,14 +205,14 @@ export class ValetudoMapRenderer {
       }
     }
 
-    // 6. AI Obstacles
+    // 7. AI Obstacles
     if (opts.showObstacles) {
       for (const entity of map.entities || []) {
         if (entity.type === 'obstacle' && entity.points.length >= 2) {
           const sx = toScreenX(entity.points[0] / map.pixelSize);
           const sy = toScreenY(entity.points[1] / map.pixelSize);
           ctx.save();
-          ctx.fillStyle = '#ff9500';
+          ctx.fillStyle = '#f59e0b';
           ctx.beginPath();
           ctx.arc(sx, sy, 6, 0, Math.PI * 2);
           ctx.fill();
@@ -205,7 +224,7 @@ export class ValetudoMapRenderer {
       }
     }
 
-    // 7. Room Labels & Selection Order Badges
+    // 8. Room Pills & Selection Sequence Badges
     for (const room of this.roomHitboxes) {
       const sx = toScreenX(room.centerX);
       const sy = toScreenY(room.centerY);
@@ -215,37 +234,47 @@ export class ValetudoMapRenderer {
       ctx.font = '600 11px system-ui, -apple-system, sans-serif';
       const label = room.name;
       const metrics = ctx.measureText(label);
-      const pillW = metrics.width + (selIndex >= 0 ? 28 : 14);
-      const pillH = 20;
+      const pillW = metrics.width + (selIndex >= 0 ? 30 : 16);
+      const pillH = 22;
 
-      ctx.fillStyle = selIndex >= 0 ? '#1c1c1e' : 'rgba(28, 28, 30, 0.72)';
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 2;
+
+      ctx.fillStyle = selIndex >= 0 ? '#0f172a' : 'rgba(15, 23, 42, 0.78)';
       ctx.beginPath();
-      ctx.roundRect(sx - pillW / 2, sy - pillH / 2, pillW, pillH, 10);
+      ctx.roundRect(sx - pillW / 2, sy - pillH / 2, pillW, pillH, 11);
       ctx.fill();
 
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
       if (selIndex >= 0) {
-        ctx.strokeStyle = '#34c759';
+        ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
-        // Sequence badge
-        ctx.fillStyle = '#34c759';
+        ctx.fillStyle = '#22c55e';
         ctx.beginPath();
-        ctx.arc(sx - pillW / 2 + 10, sy, 7, 0, Math.PI * 2);
+        ctx.arc(sx - pillW / 2 + 11, sy, 7.5, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = '#000000';
-        ctx.font = '700 10px system-ui, sans-serif';
+        ctx.fillStyle = '#052e16';
+        ctx.font = '800 10px system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(
           opts.customOrder ? String(selIndex + 1) : '✓',
-          sx - pillW / 2 + 10,
+          sx - pillW / 2 + 11,
           sy + 0.5
         );
+      } else {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
       }
 
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = '#f8fafc';
       ctx.font = '600 11px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -253,7 +282,7 @@ export class ValetudoMapRenderer {
       ctx.restore();
     }
 
-    // 8. Charger & Robot Entities
+    // 9. Charger & Robot Entities
     for (const entity of map.entities || []) {
       if (entity.type === 'charger_location' && entity.points.length >= 2) {
         const sx = toScreenX(entity.points[0] / map.pixelSize);
@@ -267,7 +296,7 @@ export class ValetudoMapRenderer {
       }
     }
 
-    // 9. Active User Zone Drawing Overlay
+    // 10. Active User Zone Drawing Overlay
     if (opts.activeZone) {
       const z = opts.activeZone;
       const x = Math.min(z.x1, z.x2);
@@ -276,20 +305,27 @@ export class ValetudoMapRenderer {
       const h = Math.abs(z.y2 - z.y1);
 
       ctx.save();
-      ctx.fillStyle = 'rgba(52, 199, 89, 0.25)';
-      ctx.strokeStyle = '#34c759';
+      ctx.fillStyle = 'rgba(34, 197, 94, 0.22)';
+      ctx.strokeStyle = '#22c55e';
       ctx.lineWidth = 2;
-      ctx.fillRect(x, y, w, h);
-      ctx.strokeRect(x, y, w, h);
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 4);
+      ctx.fill();
+      ctx.stroke();
       ctx.restore();
     }
 
-    // 10. Go-To Target Pin
+    // 11. Go-To Target Pin
     if (opts.goToPin) {
       ctx.save();
-      ctx.fillStyle = '#ff2d55';
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
       ctx.beginPath();
-      ctx.arc(opts.goToPin.x, opts.goToPin.y, 7, 0, Math.PI * 2);
+      ctx.arc(opts.goToPin.x, opts.goToPin.y, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#f43f5e';
+      ctx.beginPath();
+      ctx.arc(opts.goToPin.x, opts.goToPin.y, 6, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
@@ -304,25 +340,47 @@ export class ValetudoMapRenderer {
     const mapX = Math.round((screenX - this.transform.offsetX) / this.transform.scale);
     const mapY = Math.round((screenY - this.transform.offsetY) / this.transform.scale);
 
-    // Check pixel-accurate hit first
     const key = `${mapX},${mapY}`;
     for (const room of this.roomHitboxes) {
       if (room.pixelSet.has(key)) return room.segmentId;
     }
 
-    // Fallback to label proximity hit
     for (const room of this.roomHitboxes) {
       const dx = mapX - room.centerX;
       const dy = mapY - room.centerY;
-      if (Math.hypot(dx, dy) < 16) return room.segmentId;
+      if (Math.hypot(dx, dy) < 18) return room.segmentId;
     }
     return null;
   }
 
-  public screenToValetudoCoords(screenX: number, screenY: number, pixelSize: number): [number, number] {
+  public screenToValetudoCoords(
+    screenX: number,
+    screenY: number,
+    pixelSize: number
+  ): [number, number] {
     const mapX = (screenX - this.transform.offsetX) / this.transform.scale;
     const mapY = (screenY - this.transform.offsetY) / this.transform.scale;
     return [Math.round(mapX * pixelSize), Math.round(mapY * pixelSize)];
+  }
+
+  private drawGridBackground(ctx: CanvasRenderingContext2D, width: number, height: number) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
+    ctx.lineWidth = 1;
+    const step = 24;
+    for (let x = 0; x < width; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+    for (let y = 0; y < height; y += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   private computeBounds(map: ValetudoMapData) {
@@ -396,6 +454,7 @@ export class ValetudoMapRenderer {
   private drawPolygonRestriction(
     ctx: CanvasRenderingContext2D,
     points: number[],
+    pixelSize: number,
     toScreenX: (x: number) => number,
     toScreenY: (y: number) => number,
     fill: string,
@@ -406,8 +465,7 @@ export class ValetudoMapRenderer {
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    // Valetudo restriction points are in world mm (divide by 5 default pixelSize if needed)
-    const divisor = points[0] > 2000 ? 50 : 1;
+    const divisor = pixelSize || 5;
     for (let i = 0; i < points.length; i += 2) {
       const sx = toScreenX(points[i] / divisor);
       const sy = toScreenY(points[i + 1] / divisor);
@@ -422,9 +480,14 @@ export class ValetudoMapRenderer {
 
   private drawCharger(ctx: CanvasRenderingContext2D, x: number, y: number) {
     ctx.save();
-    ctx.fillStyle = '#34c759';
+    ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
     ctx.beginPath();
-    ctx.arc(x, y, 8, 0, Math.PI * 2);
+    ctx.arc(x, y, 13, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2;
@@ -437,30 +500,40 @@ export class ValetudoMapRenderer {
     ctx.translate(x, y);
     ctx.rotate((angleDeg * Math.PI) / 180);
 
-    // Directional heading cone
-    const grad = ctx.createRadialGradient(0, 0, 4, 0, 0, 22);
-    grad.addColorStop(0, 'rgba(10, 132, 255, 0.45)');
-    grad.addColorStop(1, 'rgba(10, 132, 255, 0)');
+    // Directional FOV / heading cone
+    const grad = ctx.createRadialGradient(0, 0, 4, 0, 0, 26);
+    grad.addColorStop(0, 'rgba(59, 130, 246, 0.55)');
+    grad.addColorStop(1, 'rgba(59, 130, 246, 0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.arc(0, 0, 22, -Math.PI / 5, Math.PI / 5);
+    ctx.arc(0, 0, 26, -Math.PI / 4.5, Math.PI / 4.5);
     ctx.closePath();
     ctx.fill();
 
-    // Robot chassis circle
+    // Outer ambient ring
+    ctx.fillStyle = 'rgba(59, 130, 246, 0.2)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Robot chassis
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.4)';
+    ctx.shadowBlur = 5;
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.arc(0, 0, 9.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#0a84ff';
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#2563eb';
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    // LiDAR turret indicator
-    ctx.fillStyle = '#0a84ff';
+    // Forward LiDAR turret dot
+    ctx.fillStyle = '#2563eb';
     ctx.beginPath();
-    ctx.arc(4, 0, 2.5, 0, Math.PI * 2);
+    ctx.arc(4.2, 0, 2.5, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.restore();
