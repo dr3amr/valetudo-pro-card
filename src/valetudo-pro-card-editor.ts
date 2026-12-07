@@ -41,60 +41,30 @@ export class ValetudoProCardEditor extends LitElement {
     }
   }
 
-  private _valueChanged(ev: Event) {
-    if (!this._config || !this.hass) return;
-    const target = ev.target as any;
-    const key = target.dataset.key;
-    const value = target.type === 'checkbox' ? target.checked : target.value;
+  private _updatePath(path: string, value: unknown) {
+    if (!this._config) return;
+    const parts = path.split('.');
+    const updated: any = { ...this._config };
 
-    const updated = { ...this._config };
-    if (key.includes('.')) {
-      const [parent, child] = key.split('.');
-      updated[parent] = { ...(updated[parent] || {}), [child]: value };
-    } else {
-      updated[key] = value;
+    if (parts.length === 1) {
+      updated[parts[0]] = value;
+    } else if (parts.length === 2) {
+      updated[parts[0]] = { ...(updated[parts[0]] || {}), [parts[1]]: value };
+    } else if (parts.length === 3) {
+      const [a, b, c] = parts;
+      updated[a] = {
+        ...(updated[a] || {}),
+        [b]: { ...((updated[a] || {})[b] || {}), [c]: value },
+      };
     }
 
     this._config = updated;
-    if (key === 'entity' || key === 'mqtt_base_topic') {
+    if (path === 'entity' || path === 'mqtt_base_topic') {
       this._runDiscovery();
     }
-    this._dispatchConfig(updated);
-  }
-
-  private _applySuggestedConfig() {
-    if (!this._detectedProfile) return;
-    const p = this._detectedProfile;
-    const suggested: ValetudoProCardConfig = {
-      ...this._config,
-      mqtt_base_topic: p.mqttBaseTopic,
-      title: `${p.vendor} ${p.model}`,
-      map_options: {
-        show_carpet: true,
-        show_no_mop_zones:
-          p.attachments.some((a) => a.type === 'mop') ||
-          p.capabilities.includes('WaterUsageControlCapability'),
-        show_obstacles: true,
-        show_path: true,
-        rotate: 0,
-      },
-      features: {
-        show_consumables: p.consumables.length > 0,
-        show_attachments: p.attachments.length > 0,
-        show_dock_actions: Boolean(p.controls.autoEmptyButton || p.controls.mopWashButton),
-        show_statistics: true,
-        enable_custom_room_order: true,
-        enable_restriction_editing: true,
-      },
-    };
-    this._config = suggested;
-    this._dispatchConfig(suggested);
-  }
-
-  private _dispatchConfig(config: ValetudoProCardConfig) {
     this.dispatchEvent(
       new CustomEvent('config-changed', {
-        detail: { config },
+        detail: { config: updated },
         bubbles: true,
         composed: true,
       })
@@ -107,169 +77,168 @@ export class ValetudoProCardEditor extends LitElement {
     const vacuumEntities = Object.keys(this.hass.states).filter((eid) =>
       eid.startsWith('vacuum.')
     );
+    const crop = this._config.map_options?.crop || {};
 
     return html`
-      <div class="editor-container">
+      <div class="editor">
         <div class="field">
-          <label>Valetudo Vacuum Entity</label>
-          <select data-key="entity" .value=${this._config.entity || ''} @change=${this._valueChanged}>
+          <label>Vacuum Entity</label>
+          <select
+            .value=${this._config.entity || ''}
+            @change=${(e: Event) =>
+              this._updatePath('entity', (e.target as HTMLSelectElement).value)}
+          >
             <option value="">-- Select Vacuum --</option>
             ${vacuumEntities.map(
               (eid) => html`
                 <option value=${eid} ?selected=${this._config.entity === eid}>
-                  ${this.hass.states[eid]?.attributes?.friendly_name || eid} (${eid})
+                  ${this.hass.states[eid]?.attributes?.friendly_name || eid}
                 </option>
               `
             )}
           </select>
         </div>
 
-        ${this._detectedProfile
-          ? html`
-              <div class="discovery-box">
-                <div class="discovery-header">
-                  <strong>
-                    ${this._probing
-                      ? 'Scanning MQTT broker...'
-                      : `Detected: ${this._detectedProfile.vendor} ${this._detectedProfile.model}`}
-                  </strong>
-                  <button class="suggest-btn" @click=${this._applySuggestedConfig}>
-                    Apply Suggested Setup
-                  </button>
-                </div>
-                <div class="discovery-meta">
-                  <span>MQTT Topic: <code>${this._detectedProfile.mqttBaseTopic}</code></span>
-                  <span>Capabilities: ${this._detectedProfile.capabilities.length}</span>
-                  <span>Consumables: ${this._detectedProfile.consumables.length}</span>
-                </div>
-              </div>
-            `
-          : ''}
-
         <div class="field">
-          <label>MQTT Base Topic</label>
+          <label>MQTT Base Topic ${this._probing ? '(scanning...)' : ''}</label>
           <input
             type="text"
-            data-key="mqtt_base_topic"
             .value=${this._config.mqtt_base_topic || this._detectedProfile?.mqttBaseTopic || ''}
-            @input=${this._valueChanged}
-            placeholder="valetudo/YourRobotIdentifier"
+            @input=${(e: Event) =>
+              this._updatePath('mqtt_base_topic', (e.target as HTMLInputElement).value)}
+            placeholder="valetudo/YourRobot"
           />
         </div>
 
-        <div class="toggles">
-          <label>
-            <input
-              type="checkbox"
-              data-key="features.show_statistics"
-              ?checked=${this._config.features?.show_statistics !== false}
-              @change=${this._valueChanged}
-            />
-            Show Cleaned Area & Time Statistics
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              data-key="features.show_consumables"
-              ?checked=${this._config.features?.show_consumables !== false}
-              @change=${this._valueChanged}
-            />
-            Show Consumables & Maintenance
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              data-key="features.show_attachments"
-              ?checked=${this._config.features?.show_attachments !== false}
-              @change=${this._valueChanged}
-            />
-            Show Mop / Water Tank Attachments
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              data-key="features.show_dock_actions"
-              ?checked=${this._config.features?.show_dock_actions !== false}
-              @change=${this._valueChanged}
-            />
-            Show Dock Actions (Empty / Wash / Dry)
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              data-key="map_options.show_no_mop_zones"
-              ?checked=${this._config.map_options?.show_no_mop_zones !== false}
-              @change=${this._valueChanged}
-            />
-            Render No-Mop Zones & Carpet Hatching
-          </label>
+        <div class="section-title">Displayed Sections & Tiles</div>
+        <div class="grid-2">
+          ${this._renderToggle('Header & Title', 'features.show_header', true)}
+          ${this._renderToggle('Attachment Pills', 'features.show_attachments', true)}
+          ${this._renderToggle('Battery Pill', 'features.show_battery', true)}
+          ${this._renderToggle('Mode & Passes Pill', 'features.show_mode_header', true)}
+          ${this._renderToggle('Transport Bar', 'features.show_transport_bar', true)}
+          ${this._renderToggle('Info & Stat Tiles', 'features.show_tiles_grid', true)}
+          ${this._renderToggle('Mode / Fan / Water', 'features.show_presets', true)}
+          ${this._renderToggle('Consumables Drawer', 'features.show_consumables', true)}
+          ${this._renderToggle('Dock Buttons', 'features.show_dock_actions', true)}
+        </div>
+
+        <div class="section-title">Map Layers</div>
+        <div class="grid-2">
+          ${this._renderToggle('Room Labels', 'map_options.show_room_labels', true)}
+          ${this._renderToggle('Carpet Hatch', 'map_options.show_carpet', true)}
+          ${this._renderToggle('No-Mop Zones', 'map_options.show_no_mop_zones', true)}
+          ${this._renderToggle('No-Go Zones', 'map_options.show_no_go_zones', true)}
+          ${this._renderToggle('Virtual Walls', 'map_options.show_virtual_walls', true)}
+          ${this._renderToggle('Obstacles', 'map_options.show_obstacles', true)}
+          ${this._renderToggle('Cleaning Path', 'map_options.show_path', true)}
+          ${this._renderToggle('Robot & Charger', 'map_options.show_robot', true)}
+        </div>
+
+        <div class="section-title">Crop Unwanted Edges (%)</div>
+        <div class="grid-2">
+          ${this._renderCropInput('Crop Top %', 'map_options.crop.top', (crop.top || 0) * 100)}
+          ${this._renderCropInput(
+            'Crop Bottom %',
+            'map_options.crop.bottom',
+            (crop.bottom || 0) * 100
+          )}
+          ${this._renderCropInput('Crop Left %', 'map_options.crop.left', (crop.left || 0) * 100)}
+          ${this._renderCropInput(
+            'Crop Right %',
+            'map_options.crop.right',
+            (crop.right || 0) * 100
+          )}
         </div>
       </div>
     `;
   }
 
+  private _renderToggle(label: string, path: string, defaultVal: boolean) {
+    const val = this._getByPath(this._config, path);
+    const checked = val === undefined ? defaultVal : Boolean(val);
+    return html`
+      <label class="toggle">
+        <input
+          type="checkbox"
+          .checked=${checked}
+          @change=${(e: Event) =>
+            this._updatePath(path, (e.target as HTMLInputElement).checked)}
+        />
+        <span>${label}</span>
+      </label>
+    `;
+  }
+
+  private _renderCropInput(label: string, path: string, pctValue: number) {
+    return html`
+      <div class="field compact">
+        <label>${label}</label>
+        <input
+          type="number"
+          min="0"
+          max="45"
+          step="1"
+          .value=${String(Math.round(pctValue))}
+          @change=${(e: Event) => {
+            const num = Math.min(45, Math.max(0, Number((e.target as HTMLInputElement).value) || 0));
+            this._updatePath(path, num / 100);
+          }}
+        />
+      </div>
+    `;
+  }
+
+  private _getByPath(obj: any, path: string): any {
+    return path.split('.').reduce((acc, k) => (acc ? acc[k] : undefined), obj);
+  }
+
   static styles = css`
-    .editor-container {
+    .editor {
       display: flex;
       flex-direction: column;
-      gap: 14px;
-      padding: 8px 0;
+      gap: 12px;
+      padding: 6px 0;
     }
     .field {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 4px;
+    }
+    .field.compact label {
+      font-size: 11px;
     }
     label {
       font-size: 13px;
       font-weight: 500;
     }
     select,
-    input[type='text'] {
-      padding: 8px 10px;
+    input[type='text'],
+    input[type='number'] {
+      padding: 7px 9px;
       border-radius: 8px;
-      border: 1px solid var(--divider-color, #ccc);
-      background: var(--card-background-color, #fff);
+      border: 1px solid var(--divider-color, #444);
+      background: var(--card-background-color, transparent);
       color: var(--primary-text-color);
-      font-size: 14px;
+      font-size: 13px;
     }
-    .discovery-box {
-      padding: 12px;
-      border-radius: 10px;
-      background: rgba(34, 197, 94, 0.12);
-      border: 1px solid rgba(34, 197, 94, 0.4);
-    }
-    .discovery-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 6px;
-    }
-    .discovery-meta {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
+    .section-title {
       font-size: 12px;
-      opacity: 0.85;
-    }
-    .suggest-btn {
-      background: #22c55e;
-      color: #052e16;
-      border: none;
-      border-radius: 6px;
-      padding: 6px 10px;
       font-weight: 700;
-      cursor: pointer;
+      text-transform: uppercase;
+      opacity: 0.75;
+      margin-top: 6px;
     }
-    .toggles {
-      display: flex;
-      flex-direction: column;
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
     }
-    .toggles label {
+    .toggle {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      font-size: 12px;
       cursor: pointer;
     }
   `;
