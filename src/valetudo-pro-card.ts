@@ -36,6 +36,7 @@ export class ValetudoProCard extends LitElement {
   private _subscribedTopic = '';
   private _isDraggingZone = false;
   private _probeAttempted = false;
+  private _lastMapTopic = '';
 
   public static async getConfigElement() {
     return document.createElement('valetudo-pro-card-editor');
@@ -98,50 +99,52 @@ export class ValetudoProCard extends LitElement {
     }
   }
 
-  protected updated(changedProps: PropertyValues): void {
+protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
 
-    if (this.hass && this._config?.entity) {
-      const nextProfile = discoverRobotFromHass(
-        this.hass,
-        this._config.entity,
-        this._config.mqtt_base_topic
-      );
+    if (!this.hass || !this._config?.entity) return;
 
+    const nextProfile = discoverRobotFromHass(
+      this.hass,
+      this._config.entity,
+      this._config.mqtt_base_topic
+    );
+    this._profile = nextProfile;
+
+    const mapTopic = `${nextProfile.mqttBaseTopic}/MapData/map-data`;
+    if (mapTopic !== this._lastMapTopic) {
+      this._lastMapTopic = mapTopic;
       if (!this._mapData) {
         this._loadCachedMap(nextProfile.mqttBaseTopic);
       }
+      this._ensureMqttMapSubscription();
+    }
 
-      this._profile = nextProfile;
-
-      if (
-        !this._config.mqtt_base_topic &&
-        !this._profile.topicAutoDetected &&
-        !this._probeAttempted &&
-        this.hass.connection
-      ) {
-        this._probeAttempted = true;
-        probeValetudoMqttTopic(
-          this.hass,
-          this._config.entity,
-          this._profile.model
-        ).then((detectedTopic) => {
-          if (detectedTopic) {
+    if (
+      !this._config.mqtt_base_topic &&
+      !nextProfile.topicAutoDetected &&
+      !this._probeAttempted &&
+      this.hass.connection
+    ) {
+      this._probeAttempted = true;
+      probeValetudoMqttTopic(this.hass, this._config.entity, nextProfile.model).then(
+        (detectedTopic) => {
+          if (detectedTopic && detectedTopic !== this._config.mqtt_base_topic) {
             this._profile = discoverRobotFromHass(
               this.hass,
               this._config.entity,
               detectedTopic
             );
+            this._lastMapTopic = `${detectedTopic}/MapData/map-data`;
             this._loadCachedMap(detectedTopic);
             this._ensureMqttMapSubscription();
+            this._renderCanvas();
           }
-        });
-      }
-
-      this._ensureMqttMapSubscription();
+        }
+      );
     }
 
-    if (this._canvas && this._mapData) {
+    if (this._canvas && this._mapData && (changedProps.has('_mapData') || changedProps.has('_config') || changedProps.has('_selectedSegments') || changedProps.has('_interactionMode') || changedProps.has('_activeZone') || changedProps.has('_goToPin'))) {
       this._renderCanvas();
     }
   }
