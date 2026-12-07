@@ -4,6 +4,13 @@ export interface RoomOverride {
   icon?: string;
 }
 
+export interface MapCropConfig {
+  top?: number;    // 0.0 - 0.45 (fraction of map height to crop from top)
+  bottom?: number; // 0.0 - 0.45
+  left?: number;   // 0.0 - 0.45
+  right?: number;  // 0.0 - 0.45
+}
+
 export interface ValetudoProCardConfig {
   type: string;
   entity: string;
@@ -12,17 +19,29 @@ export interface ValetudoProCardConfig {
   map_options?: {
     show_carpet?: boolean;
     show_no_mop_zones?: boolean;
+    show_no_go_zones?: boolean;
+    show_virtual_walls?: boolean;
     show_obstacles?: boolean;
     show_path?: boolean;
+    show_room_labels?: boolean;
+    show_charger?: boolean;
+    show_robot?: boolean;
+    map_height?: number;
     rotate?: 0 | 90 | 180 | 270;
+    crop?: MapCropConfig;
   };
   features?: {
-    show_consumables?: boolean;
+    show_header?: boolean;
     show_attachments?: boolean;
-    show_dock_actions?: boolean;
+    show_battery?: boolean;
+    show_transport_bar?: boolean;
+    show_mode_header?: boolean;
+    show_tiles_grid?: boolean;
+    show_presets?: boolean;
     show_statistics?: boolean;
+    show_consumables?: boolean;
+    show_dock_actions?: boolean;
     enable_custom_room_order?: boolean;
-    enable_restriction_editing?: boolean;
   };
   room_overrides?: RoomOverride[];
 }
