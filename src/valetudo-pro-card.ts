@@ -610,9 +610,11 @@ export class ValetudoProCard extends LitElement {
                               <div class="consumable-info">
                                 <span>${c.name}</span>
                                 <span class="consumable-val">
-                                  ${c.remainingPercent}%
-                                  ${c.remainingMinutes !== undefined
-                                    ? `(${Math.round(c.remainingMinutes / 60)}h)`
+                                  ${Number.isInteger(c.remainingPercent) ? c.remainingPercent : c.remainingPercent.toFixed(1)}%
+                                  ${c.remainingHours !== undefined
+                                    ? `(${c.remainingHours}h)`
+                                    : c.remainingMinutes !== undefined
+                                    ? `(${(c.remainingMinutes / 60).toFixed(1)}h)`
                                     : ''}
                                 </span>
                               </div>
