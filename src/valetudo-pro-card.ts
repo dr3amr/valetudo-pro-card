@@ -48,6 +48,8 @@ export class ValetudoProCard extends LitElement {
 
   private _renderer = new ValetudoMapRenderer();
   private _mqttUnsubscribe: (() => Promise<void>) | null = null;
+  private _resizeObserver?: ResizeObserver;
+  private _observedCanvas?: HTMLCanvasElement;
   private _subscribedTopic = '';
   private _activeTopic = '';
   private _isDraggingZone = false;
@@ -112,6 +114,11 @@ export class ValetudoProCard extends LitElement {
 
   public disconnectedCallback(): void {
     super.disconnectedCallback();
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = undefined;
+      this._observedCanvas = undefined;
+    }
     if (this._rafId) {
       cancelAnimationFrame(this._rafId);
       this._rafId = 0;
@@ -126,6 +133,17 @@ export class ValetudoProCard extends LitElement {
 
   protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
+
+    if (this._canvas && this._canvas !== this._observedCanvas) {
+      this._resizeObserver?.disconnect();
+      this._observedCanvas = this._canvas;
+      this._resizeObserver = new ResizeObserver(() => {
+        if (this._mapData) {
+          this._scheduleCanvasRender();
+        }
+      });
+      this._resizeObserver.observe(this._canvas);
+    }
 
     if (!this.hass || !this._config?.entity) return;
 
@@ -226,6 +244,11 @@ export class ValetudoProCard extends LitElement {
 
           const decoded = await decodeValetudoMapPayload(raw);
           if (decoded) {
+            console.info('[valetudo-pro-card] Decoded map:', {
+              layers: decoded.layers?.length ?? 0,
+              entities: decoded.entities?.length ?? 0,
+              pixelSize: decoded.pixelSize,
+            });
             this._writeCachedMap(decoded, mapTopic);
             this._mapData = decoded;
             this._scheduleCanvasRender();
