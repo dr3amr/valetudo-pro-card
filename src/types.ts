@@ -20,6 +20,7 @@ export interface ValetudoProCardConfig {
     show_consumables?: boolean;
     show_attachments?: boolean;
     show_dock_actions?: boolean;
+    show_statistics?: boolean;
     enable_custom_room_order?: boolean;
     enable_restriction_editing?: boolean;
   };
@@ -46,6 +47,7 @@ export interface DiscoveredRobotProfile {
   vendor: string;
   model: string;
   mqttBaseTopic: string;
+  topicAutoDetected: boolean;
   capabilities: string[];
   consumables: DiscoveredConsumable[];
   attachments: DiscoveredAttachment[];
@@ -61,12 +63,15 @@ export interface DiscoveredRobotProfile {
     batteryEntity?: string;
     areaStatEntity?: string;
     timeStatEntity?: string;
+    totalAreaStatEntity?: string;
+    totalTimeStatEntity?: string;
+    totalCountStatEntity?: string;
   };
 }
 
 export interface ValetudoMapLayer {
   type: 'floor' | 'wall' | 'segment' | string;
-  pixels: number[]; // Valetudo compressed pixel pairs [x, y, x, y...] or RLE
+  pixels: number[];
   compressedPixels?: number[];
   metaData?: {
     segmentId?: string;
