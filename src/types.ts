@@ -1,0 +1,114 @@
+export interface RoomOverride {
+  id: string;
+  name?: string;
+  icon?: string;
+}
+
+export interface ValetudoProCardConfig {
+  type: string;
+  entity: string;
+  mqtt_base_topic?: string;
+  title?: string;
+  map_options?: {
+    show_carpet?: boolean;
+    show_no_mop_zones?: boolean;
+    show_obstacles?: boolean;
+    show_path?: boolean;
+    rotate?: 0 | 90 | 180 | 270;
+  };
+  features?: {
+    show_consumables?: boolean;
+    show_attachments?: boolean;
+    show_dock_actions?: boolean;
+    enable_custom_room_order?: boolean;
+    enable_restriction_editing?: boolean;
+  };
+  room_overrides?: RoomOverride[];
+}
+
+export interface DiscoveredConsumable {
+  id: string;
+  name: string;
+  entityId: string;
+  remainingPercent: number;
+  remainingMinutes?: number;
+  resetTopic?: string;
+}
+
+export interface DiscoveredAttachment {
+  type: 'dustbin' | 'watertank' | 'mop';
+  label: string;
+  entityId: string;
+  attached: boolean;
+}
+
+export interface DiscoveredRobotProfile {
+  vendor: string;
+  model: string;
+  mqttBaseTopic: string;
+  capabilities: string[];
+  consumables: DiscoveredConsumable[];
+  attachments: DiscoveredAttachment[];
+  controls: {
+    fanSpeedEntity?: string;
+    waterUsageEntity?: string;
+    operationModeEntity?: string;
+    carpetModeEntity?: string;
+    carpetSensorModeEntity?: string;
+    autoEmptyButton?: string;
+    mopWashButton?: string;
+    mopDryButton?: string;
+    batteryEntity?: string;
+    areaStatEntity?: string;
+    timeStatEntity?: string;
+  };
+}
+
+export interface ValetudoMapLayer {
+  type: 'floor' | 'wall' | 'segment' | string;
+  pixels: number[]; // Valetudo compressed pixel pairs [x, y, x, y...] or RLE
+  compressedPixels?: number[];
+  metaData?: {
+    segmentId?: string;
+    name?: string;
+    active?: boolean;
+    area?: number;
+    material?: string;
+  };
+}
+
+export interface ValetudoMapEntity {
+  type:
+    | 'robot_position'
+    | 'charger_location'
+    | 'virtual_wall'
+    | 'no_go_area'
+    | 'no_mop_area'
+    | 'path'
+    | 'predicted_path'
+    | 'go_to_target'
+    | 'active_zone'
+    | 'obstacle'
+    | string;
+  points: number[];
+  metaData?: {
+    angle?: number;
+    label?: string;
+    id?: string;
+    confidence?: number;
+  };
+}
+
+export interface ValetudoMapData {
+  size: { x: number; y: number };
+  pixelSize: number;
+  layers: ValetudoMapLayer[];
+  entities: ValetudoMapEntity[];
+}
+
+export interface ZoneRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
