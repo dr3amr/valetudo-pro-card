@@ -1,6 +1,6 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { discoverRobotFromHass } from './mqtt-discovery';
+import { discoverRobotFromHass, probeValetudoMqttTopic } from './mqtt-discovery';
 import { DiscoveredRobotProfile, ValetudoProCardConfig } from './types';
 
 @customElement('valetudo-pro-card-editor')
@@ -8,19 +8,37 @@ export class ValetudoProCardEditor extends LitElement {
   @property({ attribute: false }) public hass: any;
   @state() private _config!: ValetudoProCardConfig;
   @state() private _detectedProfile: DiscoveredRobotProfile | null = null;
+  @state() private _probing = false;
 
   public setConfig(config: ValetudoProCardConfig): void {
     this._config = { ...config };
     this._runDiscovery();
   }
 
-  private _runDiscovery() {
+  private async _runDiscovery() {
     if (!this.hass || !this._config?.entity) return;
     this._detectedProfile = discoverRobotFromHass(
       this.hass,
       this._config.entity,
       this._config.mqtt_base_topic
     );
+
+    if (!this._config.mqtt_base_topic && !this._detectedProfile.topicAutoDetected) {
+      this._probing = true;
+      const probedTopic = await probeValetudoMqttTopic(
+        this.hass,
+        this._config.entity,
+        this._detectedProfile.model
+      );
+      this._probing = false;
+      if (probedTopic) {
+        this._detectedProfile = discoverRobotFromHass(
+          this.hass,
+          this._config.entity,
+          probedTopic
+        );
+      }
+    }
   }
 
   private _valueChanged(ev: Event) {
@@ -53,7 +71,9 @@ export class ValetudoProCardEditor extends LitElement {
       title: `${p.vendor} ${p.model}`,
       map_options: {
         show_carpet: true,
-        show_no_mop_zones: p.attachments.some((a) => a.type === 'mop') || p.capabilities.includes('WaterUsageControlCapability'),
+        show_no_mop_zones:
+          p.attachments.some((a) => a.type === 'mop') ||
+          p.capabilities.includes('WaterUsageControlCapability'),
         show_obstacles: true,
         show_path: true,
         rotate: 0,
@@ -62,6 +82,7 @@ export class ValetudoProCardEditor extends LitElement {
         show_consumables: p.consumables.length > 0,
         show_attachments: p.attachments.length > 0,
         show_dock_actions: Boolean(p.controls.autoEmptyButton || p.controls.mopWashButton),
+        show_statistics: true,
         enable_custom_room_order: true,
         enable_restriction_editing: true,
       },
@@ -107,15 +128,19 @@ export class ValetudoProCardEditor extends LitElement {
           ? html`
               <div class="discovery-box">
                 <div class="discovery-header">
-                  <strong>Auto-Detected: ${this._detectedProfile.vendor} ${this._detectedProfile.model}</strong>
+                  <strong>
+                    ${this._probing
+                      ? 'Scanning MQTT broker...'
+                      : `Detected: ${this._detectedProfile.vendor} ${this._detectedProfile.model}`}
+                  </strong>
                   <button class="suggest-btn" @click=${this._applySuggestedConfig}>
                     Apply Suggested Setup
                   </button>
                 </div>
                 <div class="discovery-meta">
                   <span>MQTT Topic: <code>${this._detectedProfile.mqttBaseTopic}</code></span>
-                  <span>Capabilities: ${this._detectedProfile.capabilities.length} detected</span>
-                  <span>Consumables: ${this._detectedProfile.consumables.length} sensors</span>
+                  <span>Capabilities: ${this._detectedProfile.capabilities.length}</span>
+                  <span>Consumables: ${this._detectedProfile.consumables.length}</span>
                 </div>
               </div>
             `
@@ -128,11 +153,20 @@ export class ValetudoProCardEditor extends LitElement {
             data-key="mqtt_base_topic"
             .value=${this._config.mqtt_base_topic || this._detectedProfile?.mqttBaseTopic || ''}
             @input=${this._valueChanged}
-            placeholder="valetudo/DreameL10s"
+            placeholder="valetudo/YourRobotIdentifier"
           />
         </div>
 
         <div class="toggles">
+          <label>
+            <input
+              type="checkbox"
+              data-key="features.show_statistics"
+              ?checked=${this._config.features?.show_statistics !== false}
+              @change=${this._valueChanged}
+            />
+            Show Cleaned Area & Time Statistics
+          </label>
           <label>
             <input
               type="checkbox"
@@ -202,8 +236,8 @@ export class ValetudoProCardEditor extends LitElement {
     .discovery-box {
       padding: 12px;
       border-radius: 10px;
-      background: rgba(52, 199, 89, 0.12);
-      border: 1px solid rgba(52, 199, 89, 0.4);
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.4);
     }
     .discovery-header {
       display: flex;
@@ -219,12 +253,12 @@ export class ValetudoProCardEditor extends LitElement {
       opacity: 0.85;
     }
     .suggest-btn {
-      background: #34c759;
-      color: #000;
+      background: #22c55e;
+      color: #052e16;
       border: none;
       border-radius: 6px;
       padding: 6px 10px;
-      font-weight: 600;
+      font-weight: 700;
       cursor: pointer;
     }
     .toggles {
