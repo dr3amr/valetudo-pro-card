@@ -1,41 +1,52 @@
 import { ValetudoMapData, ValetudoMapLayer } from './types';
 
-/**
- * Decodes raw MQTT payloads (JSON string, Base64, or raw Uint8Array zlib stream)
- * into a structured ValetudoMapData object using the native DecompressionStream API.
- */
 export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<ValetudoMapData | null> {
-  try {
-    let jsonString: string;
+  if (!rawPayload) return null;
 
-    if (typeof rawPayload === 'string') {
+  try {
+    if (typeof rawPayload === 'object' && !(rawPayload instanceof Uint8Array) && !(rawPayload instanceof ArrayBuffer)) {
+      const obj = rawPayload as any;
+      if (Array.isArray(obj.layers)) {
+        return normalizeMapLayers(obj as ValetudoMapData);
+      }
+      if (typeof obj.payload === 'string' || obj.payload instanceof Uint8Array) {
+        return decodeValetudoMapPayload(obj.payload);
+      }
+      return null;
+    }
+
+    let bytes: Uint8Array;
+
+    if (rawPayload instanceof Uint8Array) {
+      bytes = rawPayload;
+    } else if (rawPayload instanceof ArrayBuffer) {
+      bytes = new Uint8Array(rawPayload);
+    } else if (typeof rawPayload === 'string') {
       const trimmed = rawPayload.trim();
       if (trimmed.startsWith('{')) {
-        jsonString = trimmed;
+        return normalizeMapLayers(JSON.parse(trimmed) as ValetudoMapData);
+      }
+
+      // Detect binary string (raw bytes mapped 1:1 to charCodes) vs Base64
+      const hasHighBytes = Array.from(trimmed).some((ch) => ch.charCodeAt(0) > 127);
+      if (hasHighBytes) {
+        bytes = new Uint8Array(trimmed.length);
+        for (let i = 0; i < trimmed.length; i++) {
+          bytes[i] = trimmed.charCodeAt(i) & 0xff;
+        }
       } else {
-        // Base64 encoded zlib payload
         const binary = atob(trimmed);
-        const bytes = new Uint8Array(binary.length);
+        bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
-        jsonString = await inflateBytes(bytes);
       }
-    } else if (rawPayload instanceof Uint8Array || rawPayload instanceof ArrayBuffer) {
-      const bytes = rawPayload instanceof Uint8Array ? rawPayload : new Uint8Array(rawPayload);
-      // Check zlib magic header (0x78)
-      if (bytes[0] === 0x78) {
-        jsonString = await inflateBytes(bytes);
-      } else {
-        jsonString = new TextDecoder().decode(bytes);
-      }
-    } else if (typeof rawPayload === 'object' && rawPayload !== null) {
-      return normalizeMapLayers(rawPayload as ValetudoMapData);
     } else {
       return null;
     }
 
-    const parsed = JSON.parse(jsonString) as ValetudoMapData;
+    const inflated = await inflateWithFallback(bytes);
+    const parsed = JSON.parse(inflated) as ValetudoMapData;
     return normalizeMapLayers(parsed);
   } catch (err) {
     console.warn('[valetudo-pro-card] Failed to decode map payload:', err);
@@ -43,21 +54,31 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
   }
 }
 
-async function inflateBytes(bytes: Uint8Array): Promise<string> {
-  if ('DecompressionStream' in window) {
-    const ds = new DecompressionStream('deflate');
-    const writer = ds.writable.getWriter();
-    writer.write(bytes as BufferSource);
-    writer.close();
-    const response = new Response(ds.readable);
-    return await response.text();
+async function inflateWithFallback(bytes: Uint8Array): Promise<string> {
+  if (!('DecompressionStream' in window)) {
+    return new TextDecoder().decode(bytes);
   }
-  throw new Error('Browser does not support DecompressionStream API');
+
+  const formats: CompressionFormat[] = ['deflate', 'deflate-raw'];
+  for (const fmt of formats) {
+    try {
+      const ds = new DecompressionStream(fmt);
+      const writer = ds.writable.getWriter();
+      await writer.write(bytes as BufferSource);
+      await writer.close();
+      const text = await new Response(ds.readable).text();
+      if (text.trim().startsWith('{')) {
+        return text;
+      }
+    } catch {
+      // Try next format
+    }
+  }
+
+  // Last resort: plain UTF-8 text
+  return new TextDecoder().decode(bytes);
 }
 
-/**
- * Expands Valetudo's RLE compressedPixels [xStart, y, count, ...] into flat [x, y, x, y...] arrays.
- */
 function normalizeMapLayers(map: ValetudoMapData): ValetudoMapData {
   if (!map || !Array.isArray(map.layers)) return map;
 
