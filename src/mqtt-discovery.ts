@@ -276,18 +276,59 @@ export function discoverRobotFromHass(
         const val = parseFloat(stateObj.state);
         if (!isNaN(val)) {
           capabilities.add('ConsumableMonitoringCapability');
-          const unit = stateObj.attributes?.unit_of_measurement || '';
+          const unit = (stateObj.attributes?.unit_of_measurement || '').toLowerCase();
           const isPercent = unit === '%';
-          consumables.push({
-            id: eid,
-            name: cleanConsumableName(stateObj.attributes?.friendly_name || eid),
-            entityId: eid,
-            remainingPercent: isPercent
-              ? Math.min(100, Math.max(0, val))
-              : Math.min(100, Math.round((val / 18000) * 100)),
-            remainingMinutes: isPercent ? undefined : Math.round(val / 60),
-            resetTopic: inferConsumableResetTopic(inferredBaseTopic, lowerId),
-          });
+          const isHours = unit === 'h' || unit === 'hr' || unit === 'hrs';
+          const isSeconds = unit === 's' || unit === 'sec' || unit === 'seconds' || (!isPercent && !isHours);
+
+          const categoryKey = lowerId.includes('main_brush')
+            ? 'main_brush'
+            : lowerId.includes('side_brush')
+            ? 'side_brush'
+            : lowerId.includes('filter')
+            ? 'filter'
+            : lowerId.includes('sensor')
+            ? 'sensor'
+            : lowerId.includes('mop')
+            ? 'mop'
+            : lowerId;
+
+          const existingIdx = consumables.findIndex((c) => c.id === categoryKey);
+          const existing = existingIdx >= 0 ? consumables[existingIdx] : undefined;
+
+          const computedPercent = isPercent
+            ? Math.min(100, Math.max(0, Number(val.toFixed(1))))
+            : existing?.remainingPercent ?? Math.min(100, Math.round((val / 18000) * 100));
+
+          const computedMinutes = isSeconds
+            ? Math.round(val / 60)
+            : isHours
+            ? Math.round(val * 60)
+            : existing?.remainingMinutes;
+
+          const computedHours = isHours
+            ? Number(val.toFixed(1))
+            : isSeconds
+            ? Number((val / 3600).toFixed(1))
+            : existing?.remainingHours;
+
+          const item: DiscoveredConsumable = {
+            id: categoryKey,
+            name: isPercent || !existing
+              ? cleanConsumableName(stateObj.attributes?.friendly_name || eid)
+              : existing.name,
+            entityId: isPercent || !existing ? eid : existing.entityId,
+            remainingPercent: computedPercent,
+            remainingMinutes: computedMinutes,
+            remainingHours: computedHours,
+            resetTopic: inferConsumableResetTopic(inferredBaseTopic, lowerId) || existing?.resetTopic,
+          };
+
+          if (existingIdx === -1) {
+            consumables.push(item);
+          } else {
+            consumables[existingIdx] = item;
+          }
         }
       }
     }
