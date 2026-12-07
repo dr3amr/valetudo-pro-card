@@ -4,7 +4,11 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
   if (!rawPayload) return null;
 
   try {
-    if (typeof rawPayload === 'object' && !(rawPayload instanceof Uint8Array) && !(rawPayload instanceof ArrayBuffer)) {
+    if (
+      typeof rawPayload === 'object' &&
+      !(rawPayload instanceof Uint8Array) &&
+      !(rawPayload instanceof ArrayBuffer)
+    ) {
       const obj = rawPayload as any;
       if (Array.isArray(obj.layers)) {
         return normalizeMapLayers(obj as ValetudoMapData);
@@ -27,18 +31,18 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
         return normalizeMapLayers(JSON.parse(trimmed) as ValetudoMapData);
       }
 
-      // Detect binary string (raw bytes mapped 1:1 to charCodes) vs Base64
-      const hasHighBytes = Array.from(trimmed).some((ch) => ch.charCodeAt(0) > 127);
-      if (hasHighBytes) {
-        bytes = new Uint8Array(trimmed.length);
-        for (let i = 0; i < trimmed.length; i++) {
-          bytes[i] = trimmed.charCodeAt(i) & 0xff;
-        }
+      // Handle Python-style b'...\x..' byte literal strings
+      if (/^b(['"])/.test(trimmed) && trimmed.endsWith(trimmed[1])) {
+        bytes = parsePythonByteLiteral(trimmed.slice(2, -1));
       } else {
-        const binary = atob(trimmed);
-        bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+        const hasHighBytes = Array.from(trimmed).some((ch) => ch.charCodeAt(0) > 127);
+        if (hasHighBytes) {
+          bytes = new Uint8Array(trimmed.length);
+          for (let i = 0; i < trimmed.length; i++) {
+            bytes[i] = trimmed.charCodeAt(i) & 0xff;
+          }
+        } else {
+          bytes = base64ToBytes(trimmed);
         }
       }
     } else {
@@ -52,6 +56,62 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
     console.warn('[valetudo-pro-card] Failed to decode map payload:', err);
     return null;
   }
+}
+
+function parsePythonByteLiteral(inner: string): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+
+  while (i < inner.length) {
+    if (inner[i] === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next === 'x' && i + 3 < inner.length) {
+        const hex = inner.slice(i + 2, i + 4);
+        const byteVal = parseInt(hex, 16);
+        if (!Number.isNaN(byteVal)) {
+          out.push(byteVal);
+          i += 4;
+          continue;
+        }
+      }
+      if (next === 'n') {
+        out.push(0x0a);
+        i += 2;
+        continue;
+      }
+      if (next === 'r') {
+        out.push(0x0d);
+        i += 2;
+        continue;
+      }
+      if (next === 't') {
+        out.push(0x09);
+        i += 2;
+        continue;
+      }
+      if (next === '\\' || next === "'" || next === '"') {
+        out.push(next.charCodeAt(0));
+        i += 2;
+        continue;
+      }
+    }
+
+    out.push(inner.charCodeAt(i) & 0xff);
+    i += 1;
+  }
+
+  return new Uint8Array(out);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 async function inflateWithFallback(bytes: Uint8Array): Promise<string> {
@@ -75,7 +135,6 @@ async function inflateWithFallback(bytes: Uint8Array): Promise<string> {
     }
   }
 
-  // Last resort: plain UTF-8 text
   return new TextDecoder().decode(bytes);
 }
 
