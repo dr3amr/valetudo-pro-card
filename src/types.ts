@@ -33,6 +33,7 @@ export interface DiscoveredConsumable {
   entityId: string;
   remainingPercent: number;
   remainingMinutes?: number;
+  remainingHours?: number;
   resetTopic?: string;
 }
 
