@@ -1,4 +1,4 @@
-import { LitElement, html, css, PropertyValues } from 'lit';
+import { LitElement, html, css, PropertyValues, svg } from 'lit';
 import { customElement, property, state, query } from 'lit/decorators.js';
 import { decodeValetudoMapPayload } from './map-decoder';
 import { ValetudoMapRenderer } from './map-renderer';
@@ -12,6 +12,21 @@ import {
 import './valetudo-pro-card-editor';
 
 type InteractionMode = 'rooms' | 'zone' | 'goto';
+
+const ICON_SIZE = 16;
+
+const MonoIcons = {
+  battery: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M16 6H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1h2v-6h-2V8a2 2 0 0 0-2-2zm0 10H4V8h12v8z"/></svg>`,
+  pin: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>`,
+  zone: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 2"/></svg>`,
+  rooms: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M4 4h7v7H4V4zm9 0h7v7h-7V4zM4 13h7v7H4v-7zm9 0h7v7h-7v-7z"/></svg>`,
+  play: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`,
+  pause: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>`,
+  home: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M12 3 3 10v11h6v-6h6v6h6V10L12 3z"/></svg>`,
+  gear: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.5.5 0 0 0 .12-.61l-1.92-3.32a.5.5 0 0 0-.59-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54A.48.48 0 0 0 13.5 3h-3a.48.48 0 0 0-.48.41l-.36 2.54c-.58.23-1.12.54-1.62.94l-2.39-.96a.48.48 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.07.63-.07.94s.02.64.07.94l2.03 1.58a.48.48 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.4 1.04.71 1.62.94l.36 2.54c.05.24.24.41.48.41h3c.24 0 .44-.17.47-.41l.36-2.54c.58-.23 1.12-.54 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.47.47 0 0 0-.12-.61l-2.01-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>`,
+  area: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/></svg>`,
+  clock: svg`<svg class="mono-svg" viewBox="0 0 24 24" width="${ICON_SIZE}" height="${ICON_SIZE}" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+};
 
 @customElement('valetudo-pro-card')
 export class ValetudoProCard extends LitElement {
@@ -37,6 +52,7 @@ export class ValetudoProCard extends LitElement {
   private _activeTopic = '';
   private _isDraggingZone = false;
   private _probeStartedForEntity = '';
+  private _loggedIncomingSample = false;
   private _rafId = 0;
 
   public static async getConfigElement() {
@@ -90,6 +106,7 @@ export class ValetudoProCard extends LitElement {
     };
     this._probeStartedForEntity = '';
     this._activeTopic = '';
+    this._loggedIncomingSample = false;
     this._mapData = this._readCachedMap(this._config.mqtt_base_topic);
   }
 
@@ -197,11 +214,23 @@ export class ValetudoProCard extends LitElement {
       this._mqttUnsubscribe = await this.hass.connection.subscribeMessage(
         async (msg: any) => {
           const raw = msg?.payload !== undefined ? msg.payload : msg;
+          if (!this._loggedIncomingSample) {
+            this._loggedIncomingSample = true;
+            console.info('[valetudo-pro-card] Map MQTT message received:', {
+              topic: msg?.topic || mapTopic,
+              payloadType: typeof raw,
+              isArray: Array.isArray(raw),
+              length: typeof raw === 'string' ? raw.length : raw?.byteLength ?? raw?.length,
+            });
+          }
+
           const decoded = await decodeValetudoMapPayload(raw);
           if (decoded) {
             this._writeCachedMap(decoded, mapTopic);
             this._mapData = decoded;
             this._scheduleCanvasRender();
+          } else {
+            console.warn('[valetudo-pro-card] Could not decode map payload on', mapTopic, raw);
           }
         },
         {
@@ -274,6 +303,23 @@ export class ValetudoProCard extends LitElement {
       activeZone: this._activeZone,
       goToPin: this._goToPin,
     });
+  }
+
+  private _isRobotActiveAwayFromDock(state?: string): boolean {
+    if (!state) return false;
+    const normalized = state.toLowerCase();
+    return normalized !== 'docked' && normalized !== 'idle';
+  }
+
+  private async _togglePlayPause(vacStateValue: string) {
+    if (this._isRobotActiveAwayFromDock(vacStateValue)) {
+      await this.hass.callService('vacuum', 'pause', {
+        entity_id: this._config.entity,
+      });
+      this._showToast('Paused robot');
+    } else {
+      await this._startAction();
+    }
   }
 
   private _onCanvasPointerDown(ev: PointerEvent) {
@@ -442,6 +488,7 @@ export class ValetudoProCard extends LitElement {
     const battery = this._profile?.controls.batteryEntity
       ? this.hass.states[this._profile.controls.batteryEntity]?.state
       : vacState.attributes?.battery_level;
+    const isActive = this._isRobotActiveAwayFromDock(vacState.state);
 
     const modeTitle =
       this._interactionMode === 'zone'
@@ -470,7 +517,7 @@ export class ValetudoProCard extends LitElement {
                       )
                     : ''}
                   ${f.show_battery !== false && battery !== undefined
-                    ? html`<span class="mini-pill">🔋 ${battery}%</span>`
+                    ? html`<span class="mini-pill">${MonoIcons.battery}<span>${battery}%</span></span>`
                     : ''}
                 </div>
               </div>
@@ -491,7 +538,13 @@ export class ValetudoProCard extends LitElement {
                         : 'rooms')}
                   title="Switch interaction mode"
                 >
-                  <span class="mode-circle">${this._interactionMode === 'zone' ? '⛶' : this._interactionMode === 'goto' ? '📍' : '❖'}</span>
+                  <span class="mode-circle">
+                    ${this._interactionMode === 'zone'
+                      ? MonoIcons.zone
+                      : this._interactionMode === 'goto'
+                      ? MonoIcons.pin
+                      : MonoIcons.rooms}
+                  </span>
                   <span>${modeTitle}</span>
                 </button>
 
@@ -519,10 +572,10 @@ export class ValetudoProCard extends LitElement {
                   </button>
                   <button
                     class="capsule-play"
-                    @click=${this._startAction}
-                    title="Start cleaning"
+                    @click=${() => this._togglePlayPause(vacState.state)}
+                    title=${isActive ? 'Pause robot' : 'Start cleaning'}
                   >
-                    ▶
+                    ${isActive ? MonoIcons.pause : MonoIcons.play}
                   </button>
                 </div>
               </div>
@@ -547,13 +600,10 @@ export class ValetudoProCard extends LitElement {
                 <div class="transport-pill">
                   <button
                     class="t-btn"
-                    @click=${() =>
-                      vacState.state === 'cleaning'
-                        ? this.hass.callService('vacuum', 'pause', { entity_id: this._config.entity })
-                        : this._startAction()}
-                    title=${vacState.state === 'cleaning' ? 'Pause' : 'Start'}
+                    @click=${() => this._togglePlayPause(vacState.state)}
+                    title=${isActive ? 'Pause robot' : 'Start cleaning'}
                   >
-                    ${vacState.state === 'cleaning' ? '⏸' : '▶'}
+                    ${isActive ? MonoIcons.pause : MonoIcons.play}
                   </button>
                   <button
                     class="t-btn"
@@ -563,21 +613,21 @@ export class ValetudoProCard extends LitElement {
                       })}
                     title="Return to Dock"
                   >
-                    ⌂
+                    ${MonoIcons.home}
                   </button>
                   <button
                     class="t-btn ${this._interactionMode === 'goto' ? 'active-t' : ''}"
                     @click=${() => (this._interactionMode = 'goto')}
                     title="Pin Go-To Location"
                   >
-                    📍
+                    ${MonoIcons.pin}
                   </button>
                   <button
                     class="t-btn ${this._interactionMode === 'rooms' ? 'active-t' : ''}"
                     @click=${() => (this._interactionMode = 'rooms')}
                     title="Select Rooms"
                   >
-                    ❖
+                    ${MonoIcons.rooms}
                   </button>
                 </div>
               </div>
@@ -660,13 +710,13 @@ export class ValetudoProCard extends LitElement {
         ? this._formatDuration(this.hass.states[c.timeStatEntity]?.state)
         : null;
 
-    const tiles: Array<{ label: string; icon: string; value: string }> = [];
+    const tiles: Array<{ label: string; icon: unknown; value: string }> = [];
 
     if (fanVal) {
-      tiles.push({ label: 'Fan speed', icon: '❖', value: fanVal });
+      tiles.push({ label: 'Fan speed', icon: MonoIcons.rooms, value: fanVal });
     }
     if (f.show_battery !== false && battery !== undefined) {
-      tiles.push({ label: 'Battery', icon: '🔋', value: `${battery}%` });
+      tiles.push({ label: 'Battery', icon: MonoIcons.battery, value: `${battery}%` });
     }
     for (const item of this._profile.consumables) {
       const hrsText =
@@ -675,15 +725,15 @@ export class ValetudoProCard extends LitElement {
           : `${item.remainingPercent}%`;
       tiles.push({
         label: item.name,
-        icon: '⚙',
+        icon: MonoIcons.gear,
         value: hrsText,
       });
     }
     if (areaVal !== null) {
-      tiles.push({ label: 'Cleaned area', icon: '◫', value: areaVal });
+      tiles.push({ label: 'Cleaned area', icon: MonoIcons.area, value: areaVal });
     }
     if (timeVal !== null) {
-      tiles.push({ label: 'Cleaning time', icon: '⏳', value: timeVal });
+      tiles.push({ label: 'Cleaning time', icon: MonoIcons.clock, value: timeVal });
     }
 
     if (tiles.length === 0) return html``;
@@ -718,14 +768,14 @@ export class ValetudoProCard extends LitElement {
         ${f.show_dock_actions !== false && c.autoEmptyButton
           ? html`
               <button class="dock-chip" @click=${() => this._pressButton(c.autoEmptyButton)}>
-                💨 Empty
+                Empty Dock
               </button>
             `
           : ''}
         ${f.show_dock_actions !== false && c.mopWashButton
           ? html`
               <button class="dock-chip" @click=${() => this._pressButton(c.mopWashButton)}>
-                🧼 Wash
+                Wash Mop
               </button>
             `
           : ''}
@@ -762,6 +812,14 @@ export class ValetudoProCard extends LitElement {
       background: var(--ha-card-background, var(--card-background-color, #1e1e1e));
       color: var(--primary-text-color);
     }
+    .mono-svg {
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      min-height: 16px;
+      flex-shrink: 0;
+      display: block;
+    }
     .top-header {
       display: flex;
       justify-content: space-between;
@@ -785,11 +843,15 @@ export class ValetudoProCard extends LitElement {
       flex-wrap: wrap;
     }
     .mini-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       font-size: 11px;
       font-weight: 600;
       padding: 3px 9px;
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.08);
+      color: var(--primary-text-color);
     }
     .mini-pill.off {
       opacity: 0.4;
@@ -817,11 +879,11 @@ export class ValetudoProCard extends LitElement {
       width: 40px;
       height: 40px;
       border-radius: 999px;
-      display: grid;
-      place-items: center;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       background: rgba(185, 74, 62, 0.35);
       color: #f3b5ae;
-      font-size: 16px;
     }
     .pass-capsule {
       display: inline-flex;
@@ -834,6 +896,9 @@ export class ValetudoProCard extends LitElement {
     .capsule-btn,
     .capsule-text,
     .capsule-play {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       border: none;
       background: transparent;
       color: #f3b5ae;
@@ -869,6 +934,8 @@ export class ValetudoProCard extends LitElement {
       font-size: 12px;
       opacity: 0.65;
       pointer-events: none;
+      text-align: center;
+      padding: 0 12px;
     }
     .transport-wrap {
       display: flex;
@@ -884,13 +951,15 @@ export class ValetudoProCard extends LitElement {
       background: rgba(185, 74, 62, 0.28);
     }
     .t-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       width: 38px;
       height: 34px;
       border-radius: 999px;
       border: none;
       background: transparent;
       color: #f3b5ae;
-      font-size: 15px;
       cursor: pointer;
     }
     .t-btn.active-t {
@@ -924,6 +993,9 @@ export class ValetudoProCard extends LitElement {
       font-weight: 600;
     }
     .tile-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       opacity: 0.85;
     }
     .controls-strip {
