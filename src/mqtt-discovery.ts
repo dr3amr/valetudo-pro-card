@@ -4,6 +4,128 @@ import {
   DiscoveredRobotProfile,
 } from './types';
 
+const DISCOVERED_TOPIC_CACHE_PREFIX = 'valetudo_pro_topic_';
+
+export function getCachedBaseTopic(vacuumEntityId: string): string | null {
+  try {
+    return localStorage.getItem(`${DISCOVERED_TOPIC_CACHE_PREFIX}${vacuumEntityId}`);
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedBaseTopic(vacuumEntityId: string, baseTopic: string): void {
+  try {
+    localStorage.setItem(`${DISCOVERED_TOPIC_CACHE_PREFIX}${vacuumEntityId}`, baseTopic);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Probes the Home Assistant MQTT broker via wildcard topics to find the exact
+ * `<prefix>/<identifier>` base topic published by Valetudo's Homie & MapData nodes.
+ */
+export async function probeValetudoMqttTopic(
+  hass: any,
+  vacuumEntityId: string,
+  expectedModelOrName?: string
+): Promise<string | null> {
+  if (!hass?.connection) return null;
+
+  return new Promise((resolve) => {
+    const candidates = new Set<string>();
+    const nameMatches = new Map<string, string>();
+    const unsubs: Array<() => Promise<void>> = [];
+    let settled = false;
+
+    const finish = async (topic: string | null) => {
+      if (settled) return;
+      settled = true;
+      for (const unsub of unsubs) {
+        try {
+          await unsub();
+        } catch {
+          // Ignore unsubscribe errors
+        }
+      }
+      if (topic) {
+        setCachedBaseTopic(vacuumEntityId, topic);
+      }
+      resolve(topic);
+    };
+
+    const evaluateCandidates = () => {
+      if (candidates.size === 0) return;
+      const list = Array.from(candidates);
+
+      // If only 1 Valetudo robot is broadcasting MapData on the broker, use it immediately
+      if (list.length === 1) {
+        finish(list[0]);
+        return;
+      }
+
+      // If multiple robots exist, match by Homie `$name` against HA friendly_name/model
+      if (expectedModelOrName) {
+        const needle = expectedModelOrName.toLowerCase();
+        for (const [baseTopic, homieName] of nameMatches.entries()) {
+          if (
+            homieName.toLowerCase().includes(needle) ||
+            needle.includes(homieName.toLowerCase())
+          ) {
+            finish(baseTopic);
+            return;
+          }
+        }
+      }
+    };
+
+    // Timeout after 2.5s and return best candidate if found
+    setTimeout(() => {
+      const list = Array.from(candidates);
+      finish(list.length > 0 ? list[0] : null);
+    }, 2500);
+
+    // 1. Subscribe to retained MapData topic across all prefixes/identifiers
+    hass.connection
+      .subscribeMessage(
+        (msg: { topic: string }) => {
+          // Topic format: <prefix>/<identifier>/MapData/map-data
+          const match = msg.topic.match(/^([^/]+\/[^/]+)\/MapData\/map-data$/);
+          if (match && match[1]) {
+            candidates.add(match[1]);
+            evaluateCandidates();
+          }
+        },
+        { type: 'mqtt/subscribe', topic: '+/+/MapData/map-data' }
+      )
+      .then((unsub: () => Promise<void>) => {
+        if (settled) unsub();
+        else unsubs.push(unsub);
+      })
+      .catch(() => {});
+
+    // 2. Subscribe to Homie $name attribute to disambiguate multiple robots
+    hass.connection
+      .subscribeMessage(
+        (msg: { topic: string; payload: string }) => {
+          const match = msg.topic.match(/^([^/]+\/[^/]+)\/\$name$/);
+          if (match && match[1] && msg.payload) {
+            candidates.add(match[1]);
+            nameMatches.set(match[1], String(msg.payload));
+            evaluateCandidates();
+          }
+        },
+        { type: 'mqtt/subscribe', topic: '+/+/$name' }
+      )
+      .then((unsub: () => Promise<void>) => {
+        if (settled) unsub();
+        else unsubs.push(unsub);
+      })
+      .catch(() => {});
+  });
+}
+
 export function discoverRobotFromHass(
   hass: any,
   vacuumEntityId: string,
@@ -18,21 +140,43 @@ export function discoverRobotFromHass(
   const device = deviceId ? devices[deviceId] : null;
 
   const vendor = device?.manufacturer || 'Valetudo';
-  const model = device?.model || states[vacuumEntityId]?.attributes?.friendly_name || 'Robot Vacuum';
+  const model =
+    device?.model || states[vacuumEntityId]?.attributes?.friendly_name || 'Robot Vacuum';
 
-  // Gather all HA entities linked to this robot device
   const siblingEntityIds = deviceId
     ? Object.keys(entities).filter((eid) => entities[eid]?.device_id === deviceId)
     : Object.keys(states).filter((eid) => eid.includes('valetudo'));
 
-  // Infer MQTT base topic from unique_id (Valetudo HA discovery uses `<identifier>_<capability>`)
-  let inferredBaseTopic = explicitBaseTopic || 'valetudo/robot';
-  if (!explicitBaseTopic && vacuumReg?.unique_id) {
-    // Valetudo unique_id typically starts with the MQTT identifier (e.g., "DreameL10s_vacuum")
-    const parts = String(vacuumReg.unique_id).split('_');
-    if (parts.length > 1) {
+  // Priority: Explicit YAML config -> Cached live MQTT discovery -> Fallback heuristic
+  const cachedTopic = getCachedBaseTopic(vacuumEntityId);
+  let inferredBaseTopic = explicitBaseTopic || cachedTopic || '';
+  let topicAutoDetected = Boolean(explicitBaseTopic || cachedTopic);
+
+  if (!inferredBaseTopic) {
+    // Check device identifiers (Valetudo HA discovery registers identifier like "valetudo_DreameL10s")
+    const identifiers: Array<[string, string]> = device?.identifiers || [];
+    for (const [, idVal] of identifiers) {
+      if (typeof idVal === 'string' && idVal.toLowerCase().startsWith('valetudo_')) {
+        const rawIdent = idVal.slice('valetudo_'.length);
+        if (rawIdent) {
+          inferredBaseTopic = `valetudo/${rawIdent}`;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!inferredBaseTopic && vacuumReg?.unique_id) {
+    // Fallback parse from unique_id (e.g., "valetudo_MyRobot_vacuum" -> "valetudo/MyRobot")
+    const cleaned = String(vacuumReg.unique_id).replace(/^valetudo_/i, '');
+    const parts = cleaned.split('_');
+    if (parts[0] && parts[0].toLowerCase() !== 'vacuum') {
       inferredBaseTopic = `valetudo/${parts[0]}`;
     }
+  }
+
+  if (!inferredBaseTopic) {
+    inferredBaseTopic = 'valetudo/robot';
   }
 
   const consumables: DiscoveredConsumable[] = [];
@@ -45,7 +189,6 @@ export function discoverRobotFromHass(
     if (!stateObj) continue;
 
     const lowerId = eid.toLowerCase();
-    const friendly = (stateObj.attributes?.friendly_name || eid).toLowerCase();
 
     // 1. Controls & Selectors
     if (eid.startsWith('select.')) {
@@ -109,10 +252,16 @@ export function discoverRobotFromHass(
       }
     }
 
-    // 4. Consumables & Telemetry Sensors
+    // 4. Consumables & Statistics Sensors
     if (eid.startsWith('sensor.')) {
       if (stateObj.attributes?.device_class === 'battery') {
         controls.batteryEntity = eid;
+      } else if (lowerId.includes('total_statistics_area') || lowerId.includes('total_cleaned_area')) {
+        controls.totalAreaStatEntity = eid;
+      } else if (lowerId.includes('total_statistics_time') || lowerId.includes('total_cleaning_time')) {
+        controls.totalTimeStatEntity = eid;
+      } else if (lowerId.includes('total_statistics_count') || lowerId.includes('total_cleaning_count')) {
+        controls.totalCountStatEntity = eid;
       } else if (lowerId.includes('current_statistics_area') || lowerId.includes('cleaned_area')) {
         controls.areaStatEntity = eid;
       } else if (lowerId.includes('current_statistics_time') || lowerId.includes('cleaning_time')) {
@@ -133,7 +282,9 @@ export function discoverRobotFromHass(
             id: eid,
             name: cleanConsumableName(stateObj.attributes?.friendly_name || eid),
             entityId: eid,
-            remainingPercent: isPercent ? Math.min(100, Math.max(0, val)) : Math.min(100, Math.round((val / 18000) * 100)),
+            remainingPercent: isPercent
+              ? Math.min(100, Math.max(0, val))
+              : Math.min(100, Math.round((val / 18000) * 100)),
             remainingMinutes: isPercent ? undefined : Math.round(val / 60),
             resetTopic: inferConsumableResetTopic(inferredBaseTopic, lowerId),
           });
@@ -146,6 +297,7 @@ export function discoverRobotFromHass(
     vendor,
     model,
     mqttBaseTopic: inferredBaseTopic,
+    topicAutoDetected,
     capabilities: Array.from(capabilities),
     consumables,
     attachments,
