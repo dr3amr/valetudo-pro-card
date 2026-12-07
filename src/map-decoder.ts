@@ -1,7 +1,10 @@
 import { ValetudoMapData, ValetudoMapLayer } from './types';
 
 export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<ValetudoMapData | null> {
-  if (!rawPayload) return null;
+  if (rawPayload === null || rawPayload === undefined) {
+    console.warn('[valetudo-pro-card] Map payload is null/undefined');
+    return null;
+  }
 
   try {
     if (
@@ -13,9 +16,10 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
       if (Array.isArray(obj.layers)) {
         return normalizeMapLayers(obj as ValetudoMapData);
       }
-      if (typeof obj.payload === 'string' || obj.payload instanceof Uint8Array) {
+      if (obj.payload !== undefined) {
         return decodeValetudoMapPayload(obj.payload);
       }
+      console.warn('[valetudo-pro-card] Map object has no layers or payload:', Object.keys(obj));
       return null;
     }
 
@@ -27,31 +31,40 @@ export async function decodeValetudoMapPayload(rawPayload: unknown): Promise<Val
       bytes = new Uint8Array(rawPayload);
     } else if (typeof rawPayload === 'string') {
       const trimmed = rawPayload.trim();
+      if (!trimmed) {
+        console.warn('[valetudo-pro-card] Map payload string is empty');
+        return null;
+      }
+
       if (trimmed.startsWith('{')) {
         return normalizeMapLayers(JSON.parse(trimmed) as ValetudoMapData);
       }
 
-      // Handle Python-style b'...\x..' byte literal strings
       if (/^b(['"])/.test(trimmed) && trimmed.endsWith(trimmed[1])) {
         bytes = parsePythonByteLiteral(trimmed.slice(2, -1));
-      } else {
-        const hasHighBytes = Array.from(trimmed).some((ch) => ch.charCodeAt(0) > 127);
-        if (hasHighBytes) {
-          bytes = new Uint8Array(trimmed.length);
-          for (let i = 0; i < trimmed.length; i++) {
-            bytes[i] = trimmed.charCodeAt(i) & 0xff;
-          }
-        } else {
-          bytes = base64ToBytes(trimmed);
+      } else if (Array.from(trimmed).some((ch) => ch.charCodeAt(0) > 127)) {
+        bytes = new Uint8Array(trimmed.length);
+        for (let i = 0; i < trimmed.length; i++) {
+          bytes[i] = trimmed.charCodeAt(i) & 0xff;
         }
+      } else {
+        bytes = base64ToBytes(trimmed);
       }
     } else {
+      console.warn('[valetudo-pro-card] Unsupported map payload type:', typeof rawPayload);
       return null;
     }
 
     const inflated = await inflateWithFallback(bytes);
     const parsed = JSON.parse(inflated) as ValetudoMapData;
-    return normalizeMapLayers(parsed);
+    const normalized = normalizeMapLayers(parsed);
+
+    if (!normalized || !Array.isArray(normalized.layers)) {
+      console.warn('[valetudo-pro-card] Inflated JSON missing layers:', Object.keys(parsed || {}));
+      return null;
+    }
+
+    return normalized;
   } catch (err) {
     console.warn('[valetudo-pro-card] Failed to decode map payload:', err);
     return null;
@@ -66,8 +79,7 @@ function parsePythonByteLiteral(inner: string): Uint8Array {
     if (inner[i] === '\\' && i + 1 < inner.length) {
       const next = inner[i + 1];
       if (next === 'x' && i + 3 < inner.length) {
-        const hex = inner.slice(i + 2, i + 4);
-        const byteVal = parseInt(hex, 16);
+        const byteVal = parseInt(inner.slice(i + 2, i + 4), 16);
         if (!Number.isNaN(byteVal)) {
           out.push(byteVal);
           i += 4;
@@ -104,8 +116,8 @@ function parsePythonByteLiteral(inner: string): Uint8Array {
 }
 
 function base64ToBytes(b64: string): Uint8Array {
-  const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  const cleaned = b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = cleaned.padEnd(Math.ceil(cleaned.length / 4) * 4, '=');
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
