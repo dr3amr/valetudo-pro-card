@@ -2,7 +2,10 @@ import { LitElement, html, css, PropertyValues } from 'lit';
 import { customElement, property, state, query } from 'lit/decorators.js';
 import { decodeValetudoMapPayload } from './map-decoder';
 import { ValetudoMapRenderer } from './map-renderer';
-import { discoverRobotFromHass } from './mqtt-discovery';
+import {
+  discoverRobotFromHass,
+  probeValetudoMqttTopic,
+} from './mqtt-discovery';
 import {
   DiscoveredRobotProfile,
   ValetudoMapData,
@@ -35,6 +38,7 @@ export class ValetudoProCard extends LitElement {
   private _mqttUnsubscribe: (() => Promise<void>) | null = null;
   private _subscribedTopic = '';
   private _isDraggingZone = false;
+  private _probeAttempted = false;
 
   public static async getConfigElement() {
     return document.createElement('valetudo-pro-card-editor');
@@ -50,6 +54,7 @@ export class ValetudoProCard extends LitElement {
         show_consumables: true,
         show_attachments: true,
         show_dock_actions: true,
+        show_statistics: true,
         enable_custom_room_order: true,
       },
     };
@@ -71,10 +76,13 @@ export class ValetudoProCard extends LitElement {
         show_consumables: true,
         show_attachments: true,
         show_dock_actions: true,
+        show_statistics: true,
         enable_custom_room_order: true,
       },
       ...config,
     };
+    this._probeAttempted = false;
+    this._loadCachedMap();
   }
 
   public disconnectedCallback(): void {
@@ -94,6 +102,30 @@ export class ValetudoProCard extends LitElement {
         this._config.entity,
         this._config.mqtt_base_topic
       );
+
+      if (
+        !this._config.mqtt_base_topic &&
+        !this._profile.topicAutoDetected &&
+        !this._probeAttempted
+      ) {
+        this._probeAttempted = true;
+        probeValetudoMqttTopic(
+          this.hass,
+          this._config.entity,
+          this._profile.model
+        ).then((detectedTopic) => {
+          if (detectedTopic) {
+            this._profile = discoverRobotFromHass(
+              this.hass,
+              this._config.entity,
+              detectedTopic
+            );
+            this._loadCachedMap();
+            this._ensureMqttMapSubscription();
+          }
+        });
+      }
+
       this._ensureMqttMapSubscription();
     }
 
@@ -119,6 +151,7 @@ export class ValetudoProCard extends LitElement {
           const decoded = await decodeValetudoMapPayload(msg.payload);
           if (decoded) {
             this._mapData = decoded;
+            this._saveCachedMap(decoded);
             this._renderCanvas();
           }
         },
@@ -129,6 +162,33 @@ export class ValetudoProCard extends LitElement {
       );
     } catch (err) {
       console.warn('[valetudo-pro-card] MQTT subscribe error:', err);
+    }
+  }
+
+  private _getCacheKey(): string {
+    const topic =
+      this._config?.mqtt_base_topic ||
+      this._profile?.mqttBaseTopic ||
+      this._config?.entity;
+    return `valetudo_pro_map_${topic}`;
+  }
+
+  private _loadCachedMap() {
+    try {
+      const raw = localStorage.getItem(this._getCacheKey());
+      if (raw) {
+        this._mapData = JSON.parse(raw) as ValetudoMapData;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  private _saveCachedMap(map: ValetudoMapData) {
+    try {
+      localStorage.setItem(this._getCacheKey(), JSON.stringify(map));
+    } catch {
+      // Ignore quota exceeded errors on large maps
     }
   }
 
@@ -149,7 +209,6 @@ export class ValetudoProCard extends LitElement {
       roomOverrides: this._config.room_overrides || [],
       activeZone: this._activeZone,
       goToPin: this._goToPin,
-      draftRestriction: null,
     });
   }
 
@@ -252,7 +311,6 @@ export class ValetudoProCard extends LitElement {
       this._goToPin = null;
       this._renderCanvas();
     } else {
-      // Default full clean
       await this.hass.callService('vacuum', 'start', {
         entity_id: this._config.entity,
       });
@@ -323,6 +381,25 @@ export class ValetudoProCard extends LitElement {
     }, 3000);
   }
 
+  private _formatDuration(rawVal?: string): string | null {
+    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return null;
+    const seconds = parseFloat(rawVal);
+    if (isNaN(seconds)) return rawVal;
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    if (hrs > 0) return `${hrs}h ${mins}m`;
+    return `${mins}m`;
+  }
+
+  private _formatArea(rawVal?: string): string | null {
+    if (!rawVal || rawVal === 'unknown' || rawVal === 'unavailable') return null;
+    const num = parseFloat(rawVal);
+    if (isNaN(num)) return null;
+    // Valetudo reports area in cm² if value is very large (> 5000), otherwise m²
+    const sqm = num > 5000 ? num / 10000 : num;
+    return `${sqm.toFixed(1)} m²`;
+  }
+
   /* -------------------- Render Template -------------------- */
 
   protected render() {
@@ -337,9 +414,6 @@ export class ValetudoProCard extends LitElement {
     const battery = this._profile?.controls.batteryEntity
       ? this.hass.states[this._profile.controls.batteryEntity]?.state
       : vacState.attributes?.battery_level;
-    const areaStat = this._profile?.controls.areaStatEntity
-      ? this.hass.states[this._profile.controls.areaStatEntity]?.state
-      : null;
 
     const startLabel =
       this._interactionMode === 'rooms' && this._selectedSegments.length > 0
@@ -355,8 +429,11 @@ export class ValetudoProCard extends LitElement {
         <!-- Header & Live Attachment Pills -->
         <div class="header">
           <div class="title-group">
-            <span class="robot-title">${title}</span>
-            <span class="robot-status">${vacState.state} ${areaStat ? `• ${areaStat} m²` : ''}</span>
+            <div class="title-row">
+              <span class="status-dot ${vacState.state === 'cleaning' ? 'pulse' : ''}"></span>
+              <span class="robot-title">${title}</span>
+            </div>
+            <span class="robot-status">${vacState.state}</span>
           </div>
           <div class="badges">
             ${this._config.features?.show_attachments !== false
@@ -369,7 +446,9 @@ export class ValetudoProCard extends LitElement {
                   `
                 )
               : ''}
-            ${battery !== undefined ? html`<span class="badge battery">🔋 ${battery}%</span>` : ''}
+            ${battery !== undefined
+              ? html`<span class="badge battery">🔋 ${battery}%</span>`
+              : ''}
           </div>
         </div>
 
@@ -385,7 +464,9 @@ export class ValetudoProCard extends LitElement {
           ${!this._mapData
             ? html`
                 <div class="map-placeholder">
-                  Waiting for MQTT map stream on <code>${this._subscribedTopic}</code>...
+                  <div class="placeholder-card">
+                    <span>Waiting for map on <code>${this._subscribedTopic}</code></span>
+                  </div>
                 </div>
               `
             : ''}
@@ -416,7 +497,7 @@ export class ValetudoProCard extends LitElement {
             ${this._selectedSegments.length > 0 || this._activeZone
               ? html`
                   <button
-                    class="tool-btn"
+                    class="tool-btn yaml-btn"
                     @click=${this._copyAutomationYaml}
                     title="Copy HA Automation Service Call"
                   >
@@ -426,6 +507,9 @@ export class ValetudoProCard extends LitElement {
               : ''}
           </div>
         </div>
+
+        <!-- Statistics Strip (Area, Duration & Lifetime Totals) -->
+        ${this._config.features?.show_statistics !== false ? this._renderStatisticsBar() : ''}
 
         <!-- Primary Action & Dock Bar -->
         <div class="action-bar">
@@ -456,7 +540,8 @@ export class ValetudoProCard extends LitElement {
 
           <button
             class="icon-btn"
-            @click=${() => this.hass.callService('vacuum', 'pause', { entity_id: this._config.entity })}
+            @click=${() =>
+              this.hass.callService('vacuum', 'pause', { entity_id: this._config.entity })}
             title="Pause"
           >
             ⏸
@@ -465,13 +550,16 @@ export class ValetudoProCard extends LitElement {
           <button
             class="icon-btn"
             @click=${() =>
-              this.hass.callService('vacuum', 'return_to_base', { entity_id: this._config.entity })}
+              this.hass.callService('vacuum', 'return_to_base', {
+                entity_id: this._config.entity,
+              })}
             title="Return to Dock"
           >
             🏠
           </button>
 
-          ${this._config.features?.show_dock_actions !== false && this._profile?.controls.autoEmptyButton
+          ${this._config.features?.show_dock_actions !== false &&
+          this._profile?.controls.autoEmptyButton
             ? html`
                 <button
                   class="icon-btn"
@@ -483,7 +571,8 @@ export class ValetudoProCard extends LitElement {
               `
             : ''}
 
-          ${this._config.features?.show_dock_actions !== false && this._profile?.controls.mopWashButton
+          ${this._config.features?.show_dock_actions !== false &&
+          this._profile?.controls.mopWashButton
             ? html`
                 <button
                   class="icon-btn"
@@ -558,6 +647,63 @@ export class ValetudoProCard extends LitElement {
     `;
   }
 
+  private _renderStatisticsBar() {
+    if (!this._profile) return html``;
+    const c = this._profile.controls;
+
+    const currentArea = c.areaStatEntity
+      ? this._formatArea(this.hass.states[c.areaStatEntity]?.state)
+      : null;
+    const currentTime = c.timeStatEntity
+      ? this._formatDuration(this.hass.states[c.timeStatEntity]?.state)
+      : null;
+    const totalArea = c.totalAreaStatEntity
+      ? this._formatArea(this.hass.states[c.totalAreaStatEntity]?.state)
+      : null;
+    const totalCount = c.totalCountStatEntity
+      ? this.hass.states[c.totalCountStatEntity]?.state
+      : null;
+
+    if (!currentArea && !currentTime && !totalArea && !totalCount) return html``;
+
+    return html`
+      <div class="stats-grid">
+        ${currentArea
+          ? html`
+              <div class="stat-tile">
+                <span class="stat-label">Last Area</span>
+                <span class="stat-value">${currentArea}</span>
+              </div>
+            `
+          : ''}
+        ${currentTime
+          ? html`
+              <div class="stat-tile">
+                <span class="stat-label">Duration</span>
+                <span class="stat-value">${currentTime}</span>
+              </div>
+            `
+          : ''}
+        ${totalArea
+          ? html`
+              <div class="stat-tile">
+                <span class="stat-label">Total Area</span>
+                <span class="stat-value">${totalArea}</span>
+              </div>
+            `
+          : ''}
+        ${totalCount && totalCount !== 'unknown'
+          ? html`
+              <div class="stat-tile">
+                <span class="stat-label">Runs</span>
+                <span class="stat-value">${totalCount}</span>
+              </div>
+            `
+          : ''}
+      </div>
+    `;
+  }
+
   private _renderPresetSelectors() {
     if (!this._profile) return html``;
     const { fanSpeedEntity, waterUsageEntity, operationModeEntity } = this._profile.controls;
@@ -565,9 +711,7 @@ export class ValetudoProCard extends LitElement {
 
     return html`
       <div class="presets-bar">
-        ${operationModeEntity
-          ? this._renderSelectControl('Mode', operationModeEntity)
-          : ''}
+        ${operationModeEntity ? this._renderSelectControl('Mode', operationModeEntity) : ''}
         ${fanSpeedEntity ? this._renderSelectControl('Suction', fanSpeedEntity) : ''}
         ${waterUsageEntity ? this._renderSelectControl('Water', waterUsageEntity) : ''}
       </div>
@@ -582,7 +726,10 @@ export class ValetudoProCard extends LitElement {
     return html`
       <div class="preset-item">
         <label>${label}</label>
-        <select @change=${(e: Event) => this._selectChanged(entityId, (e.target as HTMLSelectElement).value)}>
+        <select
+          @change=${(e: Event) =>
+            this._selectChanged(entityId, (e.target as HTMLSelectElement).value)}
+        >
           ${options.map(
             (opt) => html`
               <option value=${opt} ?selected=${stateObj.state === opt}>${opt}</option>
@@ -599,29 +746,50 @@ export class ValetudoProCard extends LitElement {
       display: flex;
       flex-direction: column;
       position: relative;
-      background: var(--ha-card-background, var(--card-background-color, #1c1c1e));
+      border-radius: var(--ha-card-border-radius, 16px);
+      background: var(--ha-card-background, var(--card-background-color, #111827));
       color: var(--primary-text-color);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
     }
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 14px 16px 10px;
+      padding: 16px 18px 12px;
       gap: 8px;
       flex-wrap: wrap;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, transparent 100%);
     }
     .title-group {
       display: flex;
       flex-direction: column;
+      gap: 2px;
+    }
+    .title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+    }
+    .status-dot.pulse {
+      background: #3b82f6;
+      box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.25);
     }
     .robot-title {
       font-size: 16px;
       font-weight: 700;
+      letter-spacing: -0.01em;
     }
     .robot-status {
       font-size: 12px;
-      opacity: 0.75;
+      opacity: 0.7;
       text-transform: capitalize;
+      padding-left: 16px;
     }
     .badges {
       display: flex;
@@ -630,23 +798,32 @@ export class ValetudoProCard extends LitElement {
     }
     .badge {
       font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 12px;
+      padding: 4px 9px;
+      border-radius: 999px;
       font-weight: 600;
-      background: rgba(128, 128, 128, 0.18);
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.18);
     }
     .badge.active {
-      background: rgba(10, 132, 255, 0.22);
-      color: #4da3ff;
+      background: rgba(14, 165, 233, 0.18);
+      border-color: rgba(14, 165, 233, 0.35);
+      color: #38bdf8;
     }
     .badge.inactive {
-      opacity: 0.45;
+      opacity: 0.42;
+    }
+    .badge.battery {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.28);
+      color: #4ade80;
     }
     .map-wrapper {
       position: relative;
       width: 100%;
-      height: 340px;
-      background: rgba(0, 0, 0, 0.18);
+      height: 350px;
+      background: radial-gradient(circle at center, rgba(30, 41, 59, 0.45), rgba(15, 23, 42, 0.75));
+      border-top: 1px solid rgba(148, 163, 184, 0.12);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.12);
       touch-action: none;
     }
     canvas {
@@ -661,35 +838,73 @@ export class ValetudoProCard extends LitElement {
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 13px;
-      opacity: 0.7;
       pointer-events: none;
       padding: 16px;
-      text-align: center;
+    }
+    .placeholder-card {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 12px;
+      color: #cbd5e1;
     }
     .map-tools {
       position: absolute;
-      bottom: 10px;
-      right: 10px;
+      bottom: 12px;
+      right: 12px;
       display: flex;
-      gap: 6px;
-      background: rgba(28, 28, 30, 0.8);
+      gap: 4px;
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.12);
       padding: 4px;
-      border-radius: 10px;
-      backdrop-filter: blur(6px);
+      border-radius: 12px;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
     }
     .tool-btn {
       background: transparent;
-      color: #fff;
+      color: #e2e8f0;
       border: none;
-      padding: 5px 9px;
-      border-radius: 7px;
+      padding: 6px 10px;
+      border-radius: 8px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .tool-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
     }
     .tool-btn.selected {
-      background: #0a84ff;
+      background: #2563eb;
+      color: #ffffff;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(75px, 1fr));
+      gap: 8px;
+      padding: 10px 16px 2px;
+    }
+    .stat-tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 7px 8px;
+      border-radius: 10px;
+      background: rgba(148, 163, 184, 0.08);
+      border: 1px solid rgba(148, 163, 184, 0.1);
+    }
+    .stat-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      opacity: 0.65;
+    }
+    .stat-value {
+      font-size: 13px;
+      font-weight: 700;
+      margin-top: 2px;
     }
     .action-bar {
       display: flex;
@@ -700,36 +915,42 @@ export class ValetudoProCard extends LitElement {
     }
     .primary-btn {
       flex: 1;
-      min-width: 120px;
-      background: #34c759;
-      color: #000;
+      min-width: 125px;
+      background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+      color: #052e16;
       border: none;
-      border-radius: 10px;
-      padding: 9px 14px;
+      border-radius: 11px;
+      padding: 10px 16px;
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
+      box-shadow: 0 4px 12px rgba(34, 197, 94, 0.25);
+      transition: transform 0.1s ease;
+    }
+    .primary-btn:active {
+      transform: scale(0.98);
     }
     .pill-btn,
     .icon-btn {
-      background: rgba(128, 128, 128, 0.2);
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.16);
       color: var(--primary-text-color);
-      border: none;
-      border-radius: 10px;
+      border-radius: 11px;
       padding: 9px 12px;
       font-weight: 600;
       font-size: 13px;
       cursor: pointer;
     }
     .active-pill {
-      background: rgba(10, 132, 255, 0.28);
-      color: #4da3ff;
+      background: rgba(37, 99, 235, 0.25);
+      border-color: rgba(59, 130, 246, 0.45);
+      color: #60a5fa;
     }
     .presets-bar {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
       gap: 8px;
-      padding: 0 16px 12px;
+      padding: 0 16px 14px;
     }
     .preset-item {
       display: flex;
@@ -738,19 +959,22 @@ export class ValetudoProCard extends LitElement {
     }
     .preset-item label {
       font-size: 11px;
+      font-weight: 600;
       opacity: 0.7;
     }
     .preset-item select {
-      padding: 6px 8px;
-      border-radius: 8px;
-      border: 1px solid rgba(128, 128, 128, 0.25);
-      background: rgba(128, 128, 128, 0.12);
+      padding: 7px 9px;
+      border-radius: 9px;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      background: rgba(148, 163, 184, 0.1);
       color: var(--primary-text-color);
       font-size: 12px;
+      font-weight: 500;
     }
     .consumables-section {
-      border-top: 1px solid rgba(128, 128, 128, 0.18);
-      padding: 8px 16px 12px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+      padding: 10px 16px 14px;
+      background: rgba(0, 0, 0, 0.12);
     }
     .drawer-toggle {
       width: 100%;
@@ -783,25 +1007,27 @@ export class ValetudoProCard extends LitElement {
       grid-column: 1 / -1;
     }
     .progress-track {
-      height: 6px;
-      border-radius: 4px;
-      background: rgba(128, 128, 128, 0.25);
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.2);
       overflow: hidden;
     }
     .progress-fill {
       height: 100%;
-      background: #34c759;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #22c55e, #4ade80);
       transition: width 0.3s ease;
     }
     .progress-fill.low {
-      background: #ff3b30;
+      background: linear-gradient(90deg, #ef4444, #f87171);
     }
     .reset-btn {
       font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 6px;
-      border: 1px solid rgba(128, 128, 128, 0.3);
-      background: transparent;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(148, 163, 184, 0.08);
       color: var(--primary-text-color);
       cursor: pointer;
     }
@@ -810,18 +1036,19 @@ export class ValetudoProCard extends LitElement {
       bottom: 14px;
       left: 50%;
       transform: translateX(-50%);
-      background: #1c1c1e;
-      color: #fff;
-      padding: 8px 14px;
-      border-radius: 20px;
+      background: #0f172a;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      padding: 8px 16px;
+      border-radius: 999px;
       font-size: 12px;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      font-weight: 600;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
       z-index: 10;
     }
   `;
 }
 
-// Register card with Home Assistant's custom card picker
 (window as any).customCards = (window as any).customCards || [];
 (window as any).customCards.push({
   type: 'valetudo-pro-card',
